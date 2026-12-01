@@ -42,6 +42,8 @@ import java.util.Comparator;
 public class ClientMapStorage {
 
     private static String currentServerId = null;
+    /** Bounded per-dimension dedupe index for explorer appends; the file stays authoritative. */
+    private static final int MAX_CACHED_EXPLORER_CHUNKS = 16384;
     private static final Map<String, Map<Long, Set<UUID>>> explorerCache = new HashMap<>();
     private record PendingKey(Path root, String dimension, long chunkKey) {}
     private static final class PendingWrite {
@@ -622,7 +624,12 @@ public class ClientMapStorage {
     }
 
     private static Map<Long, Set<UUID>> loadExplorers(Path directory, String dimension) {
-        Map<Long, Set<UUID>> byChunk = new HashMap<>();
+        Map<Long, Set<UUID>> byChunk = new java.util.LinkedHashMap<>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, Set<UUID>> eldest) {
+                return size() > MAX_CACHED_EXPLORER_CHUNKS;
+            }
+        };
         Path file = directory.resolve("explorers.dat");
         if (!Files.exists(file)) return byChunk;
         try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {

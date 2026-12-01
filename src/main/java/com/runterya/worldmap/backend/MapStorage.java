@@ -30,28 +30,49 @@ public class MapStorage {
     /** Color cache size. Chunks beyond this are read back from the region files on demand. */
     private static final int MAX_CACHED_CHUNKS = 32768;
     private static final int MAX_EXPLORERS_PER_FLUSH = 4096;
+    /**
+     * Explorer sets kept in memory at once. The explorer records stay on disk, so an evicted
+     * chunk is read back from {@code explorers.dat} when it is needed again.
+     */
+    private static final int MAX_CACHED_EXPLORER_SETS = 16384;
     private final Path storageDir;
-    public record ExploredChunk(String dimension, int chunkX, int chunkZ, Set<UUID> explorers) {}
+    public record ChunkPosition(String dimension, int chunkX, int chunkZ) {}
     private record DimensionChunkKey(String dimension, long chunkKey) {}
     // Cache of loaded chunk colors, isolated by dimension and chunk coordinates.
     // Access order is tracked so the least recently used chunks are dropped first; the
     // region files stay authoritative, so an evicted chunk is simply read again later.
-    private final Map<DimensionChunkKey, int[]> chunks =
-        new java.util.LinkedHashMap<>(1024, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<DimensionChunkKey, int[]> eldest) {
-                return size() > MAX_CACHED_CHUNKS;
-            }
-        };
-    private final Map<DimensionChunkKey, Set<UUID>> explorers = new ConcurrentHashMap<>();
-    private final Set<String> loadedExplorerDimensions = ConcurrentHashMap.newKeySet();
+    private final Map<DimensionChunkKey, int[]> chunks;
+    // Explorer sets are cached the same way. Access order lets the least recently used sets go;
+    // a miss is served by scanning explorers.dat, which is also where the data lives.
+    private final Map<DimensionChunkKey, Set<UUID>> explorers;
+    private final Set<String> repairedExplorerFiles = new java.util.HashSet<>();
+    /** Parsed explorers.dat per dimension, reused while the file size is unchanged. */
+    private final Map<String, DiscoveredIndex> discoveredIndexes = new java.util.HashMap<>();
+    private record DiscoveredIndex(long fileSize, List<ChunkPosition> positions) {}
     private final Map<DimensionChunkKey, int[]> dirtyChunks = new ConcurrentHashMap<>();
     private final Queue<ExplorerRecord> dirtyExplorers = new ConcurrentLinkedQueue<>();
     private record ExplorerRecord(String dimension, long chunkKey, UUID playerId) {}
     private record RegionKey(String dimension, int regionX, int regionZ) {}
 
     public MapStorage(Path storageDir) {
+        this(storageDir, MAX_CACHED_CHUNKS, MAX_CACHED_EXPLORER_SETS);
+    }
+
+    /** Visible for tests so the eviction paths can be exercised with tiny limits. */
+    MapStorage(Path storageDir, int maxCachedChunks, int maxCachedExplorerSets) {
         this.storageDir = storageDir;
+        this.chunks = new java.util.LinkedHashMap<>(1024, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<DimensionChunkKey, int[]> eldest) {
+                return size() > maxCachedChunks;
+            }
+        };
+        this.explorers = new java.util.LinkedHashMap<>(1024, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<DimensionChunkKey, Set<UUID>> eldest) {
+                return size() > maxCachedExplorerSets;
+            }
+        };
         try {
             Files.createDirectories(storageDir);
         } catch (IOException e) {
@@ -86,15 +107,50 @@ public class MapStorage {
     }
 
     public synchronized Set<UUID> addExplorer(String dimension, int chunkX, int chunkZ, UUID playerId) {
-        loadExplorers(dimension);
         long key = (((long) chunkX) << 32) | (chunkZ & 0xffffffffL);
-        DimensionChunkKey dimensionChunkKey = new DimensionChunkKey(dimension, key);
-        Set<UUID> chunkExplorers = explorers.computeIfAbsent(dimensionChunkKey,
-            ignored -> ConcurrentHashMap.newKeySet());
+        Set<UUID> chunkExplorers = explorerSet(dimension, key);
         if (chunkExplorers.add(playerId)) {
             dirtyExplorers.add(new ExplorerRecord(dimension, key, playerId));
         }
         return Set.copyOf(chunkExplorers);
+    }
+
+    /**
+     * Returns the cached explorer set for a chunk, loading it from disk on a cache miss.
+     * The returned set is mutable and owned by this storage; callers copy it.
+     */
+    private Set<UUID> explorerSet(String dimension, long key) {
+        DimensionChunkKey dimensionChunkKey = new DimensionChunkKey(dimension, key);
+        Set<UUID> cached = explorers.get(dimensionChunkKey);
+        if (cached != null) return cached;
+        Set<UUID> loaded = new java.util.HashSet<>(readExplorersForChunk(dimension, key));
+        explorers.put(dimensionChunkKey, loaded);
+        return loaded;
+    }
+
+    /** Reads the records of a single chunk. Explorer sets are not loaded per dimension any more. */
+    private Set<UUID> readExplorersForChunk(String dimension, long chunkKey) {
+        Set<UUID> found = new java.util.HashSet<>();
+        // A record can be queued for the next flush but not written yet, and its cache entry may
+        // have been evicted meanwhile, so the pending queue is part of the answer.
+        for (ExplorerRecord record : dirtyExplorers) {
+            if (record.chunkKey() == chunkKey && record.dimension().equals(dimension)) {
+                found.add(record.playerId());
+            }
+        }
+        Path file = getDimensionDirectory(dimension).resolve("explorers.dat");
+        if (!Files.exists(file)) return found;
+        repairExplorerFile(dimension, file);
+        try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {
+            while (input.available() >= EXPLORER_RECORD_BYTES) {
+                long key = input.readLong();
+                UUID playerId = new UUID(input.readLong(), input.readLong());
+                if (key == chunkKey) found.add(playerId);
+            }
+        } catch (IOException exception) {
+            LOGGER.warn("Could not read explorer records for {}", dimension, exception);
+        }
+        return found;
     }
 
     /** Flush accumulated map updates, grouping color writes by region file. */
@@ -174,13 +230,18 @@ public class MapStorage {
     }
 
     public synchronized Set<UUID> getExplorers(String dimension, int chunkX, int chunkZ) {
-        loadExplorers(dimension);
         long key = (((long) chunkX) << 32) | (chunkZ & 0xffffffffL);
-        return Set.copyOf(explorers.getOrDefault(new DimensionChunkKey(dimension, key), Set.of()));
+        return Set.copyOf(explorerSet(dimension, key));
     }
 
-    public synchronized List<ExploredChunk> getDiscoveredChunks() {
-        List<ExploredChunk> discovered = new ArrayList<>();
+    /**
+     * Lists every chunk that has an explorer record, without the UUID sets. The parsed list is
+     * cached per dimension and rebuilt only when {@code explorers.dat} grows, so the join scan
+     * does not repeat while the map is unchanged.
+     */
+    public synchronized List<ChunkPosition> getDiscoveredChunkPositions() {
+        List<ChunkPosition> discovered = new ArrayList<>();
+        Set<DimensionChunkKey> seen = new java.util.HashSet<>();
         try (var paths = Files.list(storageDir)) {
             for (Path directory : paths.filter(Files::isDirectory).toList()) {
                 String name = directory.getFileName().toString();
@@ -191,36 +252,52 @@ public class MapStorage {
                 } catch (IllegalArgumentException exception) {
                     continue;
                 }
-                loadExplorers(dimension);
-                for (Map.Entry<DimensionChunkKey, Set<UUID>> entry : explorers.entrySet()) {
-                    DimensionChunkKey key = entry.getKey();
-                    if (!key.dimension().equals(dimension) || entry.getValue().isEmpty()) continue;
-                    int chunkX = (int) (key.chunkKey() >> 32);
-                    int chunkZ = (int) key.chunkKey();
-                    discovered.add(new ExploredChunk(dimension, chunkX, chunkZ, Set.copyOf(entry.getValue())));
+                Path file = directory.resolve("explorers.dat");
+                if (!Files.exists(file)) continue;
+                repairExplorerFile(dimension, file);
+                long fileSize = Files.size(file);
+                DiscoveredIndex index = discoveredIndexes.get(dimension);
+                if (index == null || index.fileSize() != fileSize) {
+                    index = new DiscoveredIndex(fileSize, readExploredPositions(dimension, file));
+                    discoveredIndexes.put(dimension, index);
+                }
+                for (ChunkPosition position : index.positions()) {
+                    discovered.add(position);
+                    seen.add(new DimensionChunkKey(dimension, chunkKey(position.chunkX(), position.chunkZ())));
                 }
             }
         } catch (IOException exception) {
             LOGGER.warn("Could not list world map storage directories in {}", storageDir, exception);
         }
+        // Records queued since the last flush are not in the files yet.
+        for (ExplorerRecord record : dirtyExplorers) {
+            DimensionChunkKey key = new DimensionChunkKey(record.dimension(), record.chunkKey());
+            if (seen.add(key)) {
+                discovered.add(new ChunkPosition(record.dimension(),
+                    (int) (record.chunkKey() >> 32), (int) record.chunkKey()));
+            }
+        }
         return discovered;
     }
 
-    private void loadExplorers(String dimension) {
-        if (!loadedExplorerDimensions.add(dimension)) return;
-        Path file = getDimensionDirectory(dimension).resolve("explorers.dat");
-        if (!Files.exists(file)) return;
-        repairExplorerFile(dimension, file);
+    private List<ChunkPosition> readExploredPositions(String dimension, Path file) {
+        Map<Long, ChunkPosition> positions = new java.util.LinkedHashMap<>();
         try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {
             while (input.available() >= EXPLORER_RECORD_BYTES) {
-                long chunkKey = input.readLong();
-                UUID playerId = new UUID(input.readLong(), input.readLong());
-                explorers.computeIfAbsent(new DimensionChunkKey(dimension, chunkKey),
-                    ignored -> ConcurrentHashMap.newKeySet()).add(playerId);
+                long key = input.readLong();
+                input.readLong();
+                input.readLong();
+                positions.computeIfAbsent(key, ignored ->
+                    new ChunkPosition(dimension, (int) (key >> 32), (int) key));
             }
         } catch (IOException exception) {
             LOGGER.warn("Could not read explorer records for {}", dimension, exception);
         }
+        return List.copyOf(positions.values());
+    }
+
+    private static long chunkKey(int chunkX, int chunkZ) {
+        return (((long) chunkX) << 32) | (chunkZ & 0xffffffffL);
     }
 
     /**
@@ -228,6 +305,7 @@ public class MapStorage {
      * garbage. Records are fixed size, so anything past the last whole record is discarded.
      */
     private void repairExplorerFile(String dimension, Path file) {
+        if (!repairedExplorerFiles.add(dimension)) return;
         try {
             long size = Files.size(file);
             long remainder = size % EXPLORER_RECORD_BYTES;

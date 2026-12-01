@@ -122,8 +122,62 @@ class MapStorageTest {
         storage.flushPending();
 
         MapStorage reloaded = new MapStorage(directory);
-        var discovered = reloaded.getDiscoveredChunks();
+        var discovered = reloaded.getDiscoveredChunkPositions();
         assertEquals(2, discovered.size());
         assertTrue(discovered.stream().allMatch(chunk -> "minecraft:overworld".equals(chunk.dimension())));
+    }
+
+    @Test
+    void discoveredChunkPositionsPickUpNewRecordsAfterTheFlush(@TempDir Path directory) {
+        UUID explorer = UUID.randomUUID();
+        MapStorage storage = new MapStorage(directory);
+        storage.addExplorer("minecraft:overworld", 0, 0, explorer);
+        storage.flushPending();
+        assertEquals(1, storage.getDiscoveredChunkPositions().size());
+
+        storage.addExplorer("minecraft:overworld", 5, 7, explorer);
+        storage.flushPending();
+
+        var discovered = storage.getDiscoveredChunkPositions();
+        assertEquals(2, discovered.size());
+        assertTrue(discovered.stream().anyMatch(chunk -> chunk.chunkX() == 5 && chunk.chunkZ() == 7));
+    }
+
+    @Test
+    void unflushedExplorerIsRoutedToOnJoin(@TempDir Path directory) {
+        MapStorage storage = new MapStorage(directory);
+
+        storage.addExplorer("minecraft:overworld", 2, 3, UUID.randomUUID());
+
+        var discovered = storage.getDiscoveredChunkPositions();
+        assertEquals(1, discovered.size());
+        assertEquals(2, discovered.get(0).chunkX());
+        assertEquals(3, discovered.get(0).chunkZ());
+    }
+
+    @Test
+    void evictedExplorerSetIsReloadedFromDisk(@TempDir Path directory) {
+        UUID alex = UUID.randomUUID();
+        UUID steve = UUID.randomUUID();
+        // One cached explorer set is enough to force the first chunk out of the cache.
+        MapStorage storage = new MapStorage(directory, 16, 1);
+        storage.addExplorer("minecraft:overworld", 0, 0, alex);
+        storage.flushPending();
+        storage.addExplorer("minecraft:overworld", 1, 1, steve);
+
+        assertEquals(Set.of(alex), storage.getExplorers("minecraft:overworld", 0, 0));
+        assertEquals(Set.of(steve), storage.getExplorers("minecraft:overworld", 1, 1));
+    }
+
+    @Test
+    void evictedExplorerSetStillSeesAQueuedRecord(@TempDir Path directory) {
+        UUID alex = UUID.randomUUID();
+        UUID steve = UUID.randomUUID();
+        MapStorage storage = new MapStorage(directory, 16, 1);
+        // Neither record is flushed, so a cache miss has to consult the pending queue.
+        storage.addExplorer("minecraft:overworld", 0, 0, alex);
+        storage.addExplorer("minecraft:overworld", 1, 1, steve);
+
+        assertEquals(Set.of(alex), storage.getExplorers("minecraft:overworld", 0, 0));
     }
 }

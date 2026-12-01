@@ -37,8 +37,8 @@ Minecraft **26.3 is the primary development target**; 26.1.2 and 26.2 are still
 built and published for as long as the code keeps compiling for them.
 
 [Mod Menu](https://modrinth.com/mod/modmenu) is optional and only used to expose
-the settings screen. [Hotwire](https://github.com/dearIrene/hotwire-public) is
-optional and only used for live reloading.
+the settings screen. The mod can also be reloaded live with Hotwire, but Hotwire
+is not a declared dependency: it is neither required nor suggested by the mod.
 
 ## Installation
 

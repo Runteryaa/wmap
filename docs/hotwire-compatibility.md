@@ -67,5 +67,5 @@ order.
 - A world that is already open is picked up by the `CLIENT_STARTED` listener.
   Changing worlds while the mod is stopped works as usual: the next `JOIN`
   starts the session.
-- WMap lists Hotwire under `suggests` in `fabric.mod.json`; it is never
-  required.
+- WMap does not declare Hotwire in `fabric.mod.json` at all, so it is neither
+  required nor suggested; live reload simply works when Hotwire is present.

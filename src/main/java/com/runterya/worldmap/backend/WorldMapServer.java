@@ -535,7 +535,7 @@ public class WorldMapServer {
                 player.level().getMinY(), player.level().getMaxY())
             : Integer.MIN_VALUE;
         ioExecutor.submit(() -> {
-            List<SyncChunk> discovered = activeStorage.getDiscoveredChunks().stream()
+            List<SyncChunk> discovered = activeStorage.getDiscoveredChunkPositions().stream()
                 .map(chunk -> new SyncChunk(chunk.dimension(), chunk.chunkX(), chunk.chunkZ()))
                 .sorted(Comparator.comparingInt((SyncChunk chunk) -> mapDimensionPriority(
                         chunk.dimension(), dimension, playerLayerY))

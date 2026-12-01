@@ -4,6 +4,24 @@ All notable changes to WorldMap. Versions follow `mod_version` in
 `gradle.properties`; each release is published as one jar per supported
 Minecraft version.
 
+## 1.4.16-beta
+
+### Performance
+- The server no longer keeps every explorer UUID set in memory. Explorer sets are
+  a bounded 16384 chunk LRU cache and are read back from `explorers.dat` on a
+  miss, including records that are still waiting for the next flush.
+- Joining no longer re-scans `explorers.dat` into a full in-memory map. The
+  per-dimension chunk index is parsed once and reused while the file size is
+  unchanged, and it stores positions only, not explorer UUID sets.
+- The client explorer dedupe index used when appending to `explorers.dat` is
+  bounded too. A dropped entry only costs a duplicate record, which reads back
+  as the same set.
+
+### Changed
+- Hotwire is no longer listed under `suggests` in `fabric.mod.json`. Live reload
+  still works when Hotwire is installed, but the mod declares no relationship
+  with it.
+
 ## 1.4.15-beta
 
 This release includes everything from 1.4.13 and 1.4.14; those versions were
