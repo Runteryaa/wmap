@@ -43,4 +43,5 @@ replay_*.log
 #custom
 *agy.bat
 wiki.md
+logs/
 
