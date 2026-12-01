@@ -125,15 +125,6 @@ public class WorldMapServer {
         return dimension != null && !dimension.isEmpty() && dimension.length() <= MAX_DIMENSION_ID;
     }
 
-    private static boolean isOperator(ServerPlayer player) {
-        return player.permissions().hasPermission(
-            net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER);
-    }
-
-    /** Shared waypoints belong to their creator; operators may moderate anyone's waypoint. */
-    private static boolean mayModifyWaypoint(ServerPlayer player, SyncGlobalWaypointsPayload.GlobalWaypoint waypoint) {
-        return isOperator(player) || player.getUUID().toString().equals(waypoint.creatorUuid());
-    }
     private static final java.util.Map<UUID, MapSyncTransfer> mapTransfers = new ConcurrentHashMap<>();
 
     private record SyncChunk(String dimension, int chunkX, int chunkZ) {}
@@ -346,7 +337,6 @@ public class WorldMapServer {
                         int index = findGlobalWaypoint(payload.id());
                         if (index < 0) yield false;
                         SyncGlobalWaypointsPayload.GlobalWaypoint old = globalWaypoints.get(index);
-                        if (!mayModifyWaypoint(sender, old)) yield false;
                         if (name.isEmpty() || !isValidDimensionId(dimension)
                             || !isValidWaypointPosition(payload.x(), payload.y(), payload.z())) {
                             yield false;
@@ -361,7 +351,6 @@ public class WorldMapServer {
                     case REMOVE -> {
                         int index = findGlobalWaypoint(payload.id());
                         if (index < 0) yield false;
-                        if (!mayModifyWaypoint(sender, globalWaypoints.get(index))) yield false;
                         globalWaypoints.remove(index);
                         yield true;
                     }

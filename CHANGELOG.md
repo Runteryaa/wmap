@@ -4,28 +4,16 @@ All notable changes to WorldMap. Versions follow `mod_version` in
 `gradle.properties`; each release is published as one jar per supported
 Minecraft version.
 
-## 1.4.14-beta
+## 1.4.15-beta
 
-### Security
-- Shared waypoints can only be updated or removed by their creator. Operators
-  with the gamemaster permission may still moderate any waypoint.
-- The waypoint context menu hides Edit and Remove for shared waypoints the
-  local player does not own.
+This release includes everything from 1.4.13 and 1.4.14; those versions were
+not published separately.
 
-### Validation
-- Waypoint names, categories and notes are trimmed and clamped to 64, 32 and
-  256 characters before being stored or broadcast.
-- Waypoints with a blank name, an empty or oversized dimension id, or
-  coordinates outside the world limits are ignored.
-- Packets from players that have not completed the mod handshake are ignored.
-
-### Limits
-- Waypoint edits are limited to 60 per minute per player.
-- Map chunk color reports are limited to 200 per second per player (a client
-  produces about 40 per second while streaming chunks).
-- Chunk reports with out-of-range chunk coordinates are rejected.
-
-## 1.4.13-beta
+### Added
+- Unit tests for the saved-data code paths (atomic writes, chunk and explorer
+  storage, the layered dimension key format), run by `gradlew build` for every
+  supported Minecraft version.
+- `README.md`, `CHANGELOG.md` and a documentation index.
 
 ### Performance
 - Region textures are a bounded LRU cache (128 textures) instead of growing for
@@ -34,6 +22,32 @@ Minecraft version.
 - Server chunk color caches and the client report history are bounded too, with
   a fallback to the stored map data.
 - Zoomed-out views no longer rebuild thousands of region textures at once.
+
+### Waypoint sharing
+- Shared waypoints stay collaborative: any player on the server can edit or
+  remove them, and the context menu always offers Edit and Remove.
+- Private waypoints are local only. They are never sent to the server, so the
+  server never stores them and never rate limits them.
+
+### Validation
+- Waypoint names, categories and notes are trimmed and clamped to 64, 32 and
+  256 characters before being stored or broadcast, so a modified client cannot
+  store unbounded strings.
+- Waypoints with a blank name, an empty or oversized dimension id, or
+  coordinates outside the world limits are ignored.
+- Packets from players that have not completed the mod handshake are ignored.
+
+### Limits
+- Edits to the shared waypoint list are limited to 60 per minute per player,
+  which only bounds flooding of the server list.
+- Map chunk color reports are limited to 200 per second per player (a client
+  produces about 40 per second while streaming chunks).
+- Chunk reports with out-of-range chunk coordinates are rejected.
+
+### Cleanup
+- Remove the unused debug classes and development scratch files that were being
+  packaged into release jars.
+- Tests no longer write log files into the project directory.
 
 ## 1.4.12-beta
 

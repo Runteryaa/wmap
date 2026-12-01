@@ -190,18 +190,4 @@ public class WaypointManager {
     public static boolean isServerWaypointSharingAvailable() {
         return serverWaypointSharingAvailable;
     }
-
-    /**
-     * Whether the local player may edit or remove this waypoint. Local waypoints are always
-     * editable; a shared waypoint belongs to its creator, and operators may moderate any.
-     */
-    public static boolean canModify(Waypoint waypoint) {
-        if (!waypoint.isGlobal()) return true;
-        var player = net.minecraft.client.Minecraft.getInstance().player;
-        if (player == null) return false;
-        if (waypoint.getCreatorUuid() == null || waypoint.getCreatorUuid().isEmpty()) return true;
-        if (player.getUUID().toString().equals(waypoint.getCreatorUuid())) return true;
-        return player.permissions().hasPermission(
-            net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER);
-    }
 }

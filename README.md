@@ -16,8 +16,8 @@ layered (Nether/cave) views. Built for Fabric.
   with a layer selector, including per-dimension ceilings for dimensions with a
   bedrock roof. See [docs/layered-dimension-compatibility.md](docs/layered-dimension-compatibility.md).
 - **Waypoints.** Local and shared waypoints with icons, colors, categories and
-  notes. Shared waypoints belong to their creator and only the creator (or an
-  operator) can edit or remove them.
+  notes. Private waypoints stay on your client; shared waypoints are stored on
+  the server and can be edited by anyone on it.
 - **Player markers.** Other players are drawn on the map using the same colors
   as the vanilla locator bar.
 - **Exploration statistics.** Per-player explored area and chunk counts.
