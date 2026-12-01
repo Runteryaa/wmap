@@ -44,18 +44,21 @@ public class WaypointContextMenuScreen extends Screen {
             }).bounds(centerX - 100, top, 200, 20).build());
         }
         int actionTop = canTeleport ? top + 24 : top;
-        this.addRenderableWidget(Button.builder(Localization.component("waypoint_menu.edit"), button -> {
-            com.runterya.worldmap.client.ClientPlatform.setScreen(this.minecraft, new WaypointAddScreen(this.parent, this.waypoint));
-        }).bounds(centerX - 100, actionTop, 200, 20).build());
-        this.addRenderableWidget(Button.builder(Localization.component("waypoint_menu.remove"), button -> {
-            WaypointManager.removeWaypoint(this.waypoint);
-            if (this.minecraft.player != null) {
-                this.minecraft.player.sendSystemMessage(Localization.component("waypoint_menu.removed"));
-            }
-            com.runterya.worldmap.client.ClientPlatform.setScreen(this.minecraft, this.parent);
-        }).bounds(centerX - 100, actionTop + 24, 200, 20).build());
+        boolean canModify = WaypointManager.canModify(this.waypoint);
+        if (canModify) {
+            this.addRenderableWidget(Button.builder(Localization.component("waypoint_menu.edit"), button -> {
+                com.runterya.worldmap.client.ClientPlatform.setScreen(this.minecraft, new WaypointAddScreen(this.parent, this.waypoint));
+            }).bounds(centerX - 100, actionTop, 200, 20).build());
+            this.addRenderableWidget(Button.builder(Localization.component("waypoint_menu.remove"), button -> {
+                WaypointManager.removeWaypoint(this.waypoint);
+                if (this.minecraft.player != null) {
+                    this.minecraft.player.sendSystemMessage(Localization.component("waypoint_menu.removed"));
+                }
+                com.runterya.worldmap.client.ClientPlatform.setScreen(this.minecraft, this.parent);
+            }).bounds(centerX - 100, actionTop + 24, 200, 20).build());
+        }
         this.addRenderableWidget(Button.builder(Localization.component("waypoint_menu.back"), button -> com.runterya.worldmap.client.ClientPlatform.setScreen(this.minecraft, this.parent))
-            .bounds(centerX - 100, actionTop + 48, 200, 20).build());
+            .bounds(centerX - 100, canModify ? actionTop + 48 : actionTop, 200, 20).build());
     }
 
     @Override

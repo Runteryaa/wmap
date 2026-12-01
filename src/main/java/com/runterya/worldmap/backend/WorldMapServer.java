@@ -74,6 +74,66 @@ public class WorldMapServer {
                 return size() > MAX_CLIENT_TINTED_CHUNKS;
             }
         });
+
+    // Limits for data a client can push into the server. Without them, one modded client can
+    // flood the log, the disk and every other player with arbitrary packets.
+    private static final int MAX_WAYPOINT_NAME = 64;
+    private static final int MAX_WAYPOINT_CATEGORY = 32;
+    private static final int MAX_WAYPOINT_NOTE = 256;
+    private static final int MAX_DIMENSION_ID = 128;
+    private static final int MAX_BLOCK_COORDINATE = 30_000_000;
+    private static final int MIN_BLOCK_Y = -2048;
+    private static final int MAX_BLOCK_Y = 4096;
+    private static final int MAX_WAYPOINT_EDITS_PER_MINUTE = 60;
+    private static final int MAX_CHUNK_REPORTS_PER_SECOND = 200;
+    private static final long WAYPOINT_WINDOW_MILLIS = 60_000L;
+    private static final long CHUNK_REPORT_WINDOW_MILLIS = 1_000L;
+    private static final Map<UUID, RateWindow> waypointEditRates = new ConcurrentHashMap<>();
+    private static final Map<UUID, RateWindow> chunkReportRates = new ConcurrentHashMap<>();
+
+    /** Simple fixed-window counter; only touched from the server thread. */
+    private static final class RateWindow {
+        private long windowStart;
+        private int count;
+    }
+
+    private static boolean allow(Map<UUID, RateWindow> windows, UUID player, int limit, long windowMillis) {
+        long now = System.currentTimeMillis();
+        RateWindow window = windows.computeIfAbsent(player, ignored -> new RateWindow());
+        if (now - window.windowStart >= windowMillis) {
+            window.windowStart = now;
+            window.count = 0;
+        }
+        if (window.count >= limit) return false;
+        window.count++;
+        return true;
+    }
+
+    /** Trims and shortens free text from a packet so a client cannot store unbounded strings. */
+    private static String clampText(String value, int maxLength) {
+        if (value == null) return "";
+        String trimmed = value.trim();
+        return trimmed.length() <= maxLength ? trimmed : trimmed.substring(0, maxLength);
+    }
+
+    private static boolean isValidWaypointPosition(int x, int y, int z) {
+        return Math.abs(x) <= MAX_BLOCK_COORDINATE && Math.abs(z) <= MAX_BLOCK_COORDINATE
+            && y >= MIN_BLOCK_Y && y <= MAX_BLOCK_Y;
+    }
+
+    private static boolean isValidDimensionId(String dimension) {
+        return dimension != null && !dimension.isEmpty() && dimension.length() <= MAX_DIMENSION_ID;
+    }
+
+    private static boolean isOperator(ServerPlayer player) {
+        return player.permissions().hasPermission(
+            net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER);
+    }
+
+    /** Shared waypoints belong to their creator; operators may moderate anyone's waypoint. */
+    private static boolean mayModifyWaypoint(ServerPlayer player, SyncGlobalWaypointsPayload.GlobalWaypoint waypoint) {
+        return isOperator(player) || player.getUUID().toString().equals(waypoint.creatorUuid());
+    }
     private static final java.util.Map<UUID, MapSyncTransfer> mapTransfers = new ConcurrentHashMap<>();
 
     private record SyncChunk(String dimension, int chunkX, int chunkZ) {}
@@ -179,6 +239,15 @@ public class WorldMapServer {
                 if (!MODDED_PLAYERS.contains(context.player().getUUID()) || payload.colors().length != 256) {
                     return;
                 }
+                if (!isValidDimensionId(payload.dimension())
+                    || Math.abs((long) payload.chunkX()) * 16 > MAX_BLOCK_COORDINATE
+                    || Math.abs((long) payload.chunkZ()) * 16 > MAX_BLOCK_COORDINATE) {
+                    return;
+                }
+                if (!allow(chunkReportRates, context.player().getUUID(), MAX_CHUNK_REPORTS_PER_SECOND,
+                        CHUNK_REPORT_WINDOW_MILLIS)) {
+                    return;
+                }
                 // Client biome color resources are authoritative for map tinting;
                 // persist and share the vanilla-resolved colors it reports.
                 String playerDimension = context.player().level().dimension().identifier().toString();
@@ -247,11 +316,28 @@ public class WorldMapServer {
         ServerPlayNetworking.registerGlobalReceiver(AddGlobalWaypointPayload.ID, (payload, context) -> {
             ServerPlayer sender = context.player();
             context.server().execute(() -> {
+                if (!MODDED_PLAYERS.contains(sender.getUUID())) return;
+                if (!allow(waypointEditRates, sender.getUUID(), MAX_WAYPOINT_EDITS_PER_MINUTE,
+                        WAYPOINT_WINDOW_MILLIS)) {
+                    return;
+                }
+
+                // Everything below is attacker-controlled input: trim and bound it before storing.
+                String name = clampText(payload.name(), MAX_WAYPOINT_NAME);
+                String category = clampText(payload.category(), MAX_WAYPOINT_CATEGORY);
+                String note = clampText(payload.note(), MAX_WAYPOINT_NOTE);
+                String dimension = clampText(payload.dimension(), MAX_DIMENSION_ID);
+                String icon = payload.icon();
+
                 boolean changed = switch (payload.action()) {
                     case ADD -> {
+                        if (name.isEmpty() || !isValidDimensionId(dimension)
+                            || !isValidWaypointPosition(payload.x(), payload.y(), payload.z())) {
+                            yield false;
+                        }
                         globalWaypoints.add(new SyncGlobalWaypointsPayload.GlobalWaypoint(
-                            UUID.randomUUID().toString(), payload.name(), payload.x(), payload.y(), payload.z(),
-                            payload.color(), payload.dimension(), payload.icon(), payload.category(), payload.note(),
+                            UUID.randomUUID().toString(), name, payload.x(), payload.y(), payload.z(),
+                            payload.color(), dimension, icon, category, note,
                             sender.getUUID().toString(), sender.getName().getString()
                         ));
                         yield true;
@@ -260,14 +346,25 @@ public class WorldMapServer {
                         int index = findGlobalWaypoint(payload.id());
                         if (index < 0) yield false;
                         SyncGlobalWaypointsPayload.GlobalWaypoint old = globalWaypoints.get(index);
+                        if (!mayModifyWaypoint(sender, old)) yield false;
+                        if (name.isEmpty() || !isValidDimensionId(dimension)
+                            || !isValidWaypointPosition(payload.x(), payload.y(), payload.z())) {
+                            yield false;
+                        }
                         globalWaypoints.set(index, new SyncGlobalWaypointsPayload.GlobalWaypoint(
-                            payload.id(), payload.name(), payload.x(), payload.y(), payload.z(), payload.color(),
-                            payload.dimension(), payload.icon(), payload.category(), payload.note(),
+                            payload.id(), name, payload.x(), payload.y(), payload.z(), payload.color(),
+                            dimension, icon, category, note,
                             old.creatorUuid(), old.creatorName()
                         ));
                         yield true;
                     }
-                    case REMOVE -> globalWaypoints.removeIf(wp -> wp.id() != null && wp.id().equals(payload.id()));
+                    case REMOVE -> {
+                        int index = findGlobalWaypoint(payload.id());
+                        if (index < 0) yield false;
+                        if (!mayModifyWaypoint(sender, globalWaypoints.get(index))) yield false;
+                        globalWaypoints.remove(index);
+                        yield true;
+                    }
                     case DELETE_OWNED -> globalWaypoints.removeIf(wp -> sender.getUUID().toString().equals(wp.creatorUuid()));
                 };
                 if (!changed) return;
@@ -286,6 +383,8 @@ public class WorldMapServer {
             mapTransfers.remove(handler.getPlayer().getUUID());
             lastChunkView.remove(handler.getPlayer().getUUID());
             lastPlayerDimension.remove(handler.getPlayer().getUUID());
+            waypointEditRates.remove(handler.getPlayer().getUUID());
+            chunkReportRates.remove(handler.getPlayer().getUUID());
         });
 
         ServerLifecycleEvents.SERVER_STARTING.register(WorldMapServer::startSession);
@@ -345,6 +444,8 @@ public class WorldMapServer {
         lastChunkView.clear();
         lastPlayerDimension.clear();
         clientTintedChunks.clear();
+        waypointEditRates.clear();
+        chunkReportRates.clear();
         globalWaypoints.clear();
         globalWaypointsFile = null;
         tickCount = 0;
