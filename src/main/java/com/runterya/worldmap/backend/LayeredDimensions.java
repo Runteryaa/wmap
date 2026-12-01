@@ -61,50 +61,70 @@ public final class LayeredDimensions {
         }
     }
 
+    /** One entry from a mod's layered dimension file. */
+    public record Declaration(String id, Integer maxLayerY) {}
+
     private static void loadFile(String modId, Path file) {
         try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             JsonElement json = JsonParser.parseReader(reader);
-            if (!json.isJsonArray()) {
-                WorldMapMod.LOGGER.warn("Ignoring {}: expected a JSON array of dimension IDs", file);
-                return;
+            for (Declaration declaration : parseDeclarations(json, file.toString())) {
+                DIMENSIONS.add(declaration.id());
+                if (declaration.maxLayerY() != null) {
+                    MAX_LAYER_Y.put(declaration.id(), declaration.maxLayerY());
+                }
             }
-            json.getAsJsonArray().forEach(entry -> {
-                String value;
-                Integer maxLayerY = null;
-                if (entry.isJsonPrimitive() && entry.getAsJsonPrimitive().isString()) {
-                    value = entry.getAsString();
-                } else if (entry.isJsonObject()) {
-                    JsonObject declaration = entry.getAsJsonObject();
-                    JsonElement idElement = declaration.get("id");
-                    if (idElement == null || !idElement.isJsonPrimitive()
-                        || !idElement.getAsJsonPrimitive().isString()) {
-                        WorldMapMod.LOGGER.warn("Ignoring layered dimension entry without a string 'id' in {}", file);
-                        return;
-                    }
-                    value = idElement.getAsString();
-                    JsonElement maxLayerElement = declaration.get("max_layer_y");
-                    if (maxLayerElement != null) {
-                        try {
-                            maxLayerY = maxLayerElement.getAsInt();
-                        } catch (RuntimeException exception) {
-                            WorldMapMod.LOGGER.warn("Ignoring invalid max_layer_y for '{}' in {}", value, file);
-                        }
-                    }
-                } else {
-                    WorldMapMod.LOGGER.warn("Ignoring invalid layered dimension entry in {}", file);
-                    return;
-                }
-                Identifier id = Identifier.tryParse(value);
-                if (id == null) {
-                    WorldMapMod.LOGGER.warn("Ignoring invalid dimension ID '{}' in {}", value, file);
-                    return;
-                }
-                DIMENSIONS.add(id.toString());
-                if (maxLayerY != null) MAX_LAYER_Y.put(id.toString(), maxLayerY);
-            });
             WorldMapMod.LOGGER.debug("Loaded layered dimension declarations for mod {}", modId);
         } catch (Exception exception) {
             WorldMapMod.LOGGER.warn("Could not read layered dimension declarations for mod {} from {}", modId, file, exception);
         }
+    }
+
+    /**
+     * Parses a declarations file. Entries that are not a dimension ID string or an object with a
+     * string {@code id} are skipped with a warning, so one bad entry from another mod cannot stop
+     * the rest of the file (or the mod) from loading.
+     *
+     * @param source a description of where the JSON came from, used in log messages
+     */
+    public static java.util.List<Declaration> parseDeclarations(JsonElement json, String source) {
+        if (json == null || !json.isJsonArray()) {
+            WorldMapMod.LOGGER.warn("Ignoring {}: expected a JSON array of dimension IDs", source);
+            return java.util.List.of();
+        }
+        java.util.List<Declaration> declarations = new java.util.ArrayList<>();
+        json.getAsJsonArray().forEach(entry -> {
+            String value;
+            Integer maxLayerY = null;
+            if (entry.isJsonPrimitive() && entry.getAsJsonPrimitive().isString()) {
+                value = entry.getAsString();
+            } else if (entry.isJsonObject()) {
+                JsonObject declaration = entry.getAsJsonObject();
+                JsonElement idElement = declaration.get("id");
+                if (idElement == null || !idElement.isJsonPrimitive()
+                    || !idElement.getAsJsonPrimitive().isString()) {
+                    WorldMapMod.LOGGER.warn("Ignoring layered dimension entry without a string 'id' in {}", source);
+                    return;
+                }
+                value = idElement.getAsString();
+                JsonElement maxLayerElement = declaration.get("max_layer_y");
+                if (maxLayerElement != null) {
+                    try {
+                        maxLayerY = maxLayerElement.getAsInt();
+                    } catch (RuntimeException exception) {
+                        WorldMapMod.LOGGER.warn("Ignoring invalid max_layer_y for '{}' in {}", value, source);
+                    }
+                }
+            } else {
+                WorldMapMod.LOGGER.warn("Ignoring invalid layered dimension entry in {}", source);
+                return;
+            }
+            Identifier id = Identifier.tryParse(value);
+            if (id == null) {
+                WorldMapMod.LOGGER.warn("Ignoring invalid dimension ID '{}' in {}", value, source);
+                return;
+            }
+            declarations.add(new Declaration(id.toString(), maxLayerY));
+        });
+        return declarations;
     }
 }

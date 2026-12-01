@@ -4,6 +4,50 @@ All notable changes to WorldMap. Versions follow `mod_version` in
 `gradle.properties`; each release is published as one jar per supported
 Minecraft version.
 
+## 1.4.17-beta
+
+### Performance
+- The client no longer keeps the entire shared map in memory. Chunk colors are a
+  bounded LRU cache (32768 chunks) over the copies already saved on disk; when a
+  region is rebuilt and a chunk is missing, the whole region is read back in the
+  background and applied on the client thread within the existing per-tick
+  budget.
+- Switching the map layer no longer builds a texture for every chunk the client
+  has ever seen. Only the textures are dropped, and the next frame rebuilds just
+  the viewport.
+- Waypoint lookups are cached until the waypoint lists or the active world
+  change. The map screen and the tick handler call this several times per frame,
+  and each call used to copy and filter the whole list.
+- Waypoint labels above the world update every 10 ticks instead of every tick,
+  and their text components are cached by name.
+- Map colors are run length encoded on the wire. A typical chunk is a handful of
+  colors instead of 256 raw ints, with a lossless raw fallback for noisy
+  terrain. This covers both the server update and the client color report.
+- Live chunk updates are only sent to players within 128 chunks (2048 blocks) in
+  the same dimension. Everything else is already on disk and arrives on join.
+
+### Added
+- `lowMemoryMode` setting (also a toggle in the map settings screen). It lowers
+  the region texture and chunk cache limits, trading a little disk re-reading
+  for a much smaller footprint.
+- `explorers.dat` compaction: the append-only file is rewritten without
+  duplicate records once it has grown to at least 50000 records and doubled
+  since the last compaction. Applied on both the server and the client.
+- Packet codec round trip tests, color encoding tests and explorer compaction
+  tests.
+- A dedicated server smoke test workflow. It starts a real server with
+  `gradlew runServer`, waits for the server to finish starting and fails if the
+  mod cannot load there.
+- Modrinth publishing now runs automatically for every published GitHub
+  release, with the version and `version-type` taken from the release. The
+  manual workflows remain for re-publishing.
+
+### Fixed
+- `worldmap.json` is written atomically, so a crash during a save cannot leave
+  a truncated config behind.
+- Exploration statistics now scan region files sequentially instead of seeking twice
+  per chunk.
+
 ## 1.4.16-beta
 
 ### Performance

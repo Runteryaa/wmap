@@ -1,0 +1,82 @@
+name: Dedicated server smoke test
+
+# The mod is loaded on dedicated servers as well as clients, but a client-only
+# mistake (a class or initializer that only exists in the client source set, or
+# a registration that only works in game) does not show up in a build. This job
+# starts a real dedicated server and fails if the mod does not load or the
+# server does not finish starting.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  dedicated-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Setup JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Make gradle wrapper executable
+        run: chmod +x ./gradlew
+      - name: Run dedicated server
+        run: |
+          mkdir -p run
+          echo "eula=true" > run/eula.txt
+          printf 'online-mode=false\nlevel-type=minecraft\\:flat\nmax-tick-time=-1\n' > run/server.properties
+
+          # Start the server in the background. `timeout` is a safety net so a hung
+          # server can never keep the job alive.
+          timeout --signal=INT 360 ./gradlew runServer --console=plain > server.log 2>&1 &
+          GRADLE_PID=$!
+
+          STARTED=0
+          for attempt in $(seq 1 60); do
+            if grep -q 'Done (' server.log; then
+              STARTED=1
+              break
+            fi
+            if ! kill -0 "$GRADLE_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$STARTED" -ne 1 ]; then
+            echo "::error::Dedicated server did not finish starting"
+            tail -n 200 server.log || true
+            exit 1
+          fi
+
+          echo "Dedicated server started with the mod installed."
+
+          # Stop it cleanly so the shutdown path (map flush) also runs.
+          pkill -INT -f devlaunchinjector || true
+          for attempt in $(seq 1 24); do
+            if ! kill -0 "$GRADLE_PID" 2>/dev/null; then break; fi
+            sleep 5
+          done
+          kill -9 "$GRADLE_PID" 2>/dev/null || true
+
+          if grep -E 'NoClassDefFoundError|ClassNotFoundException|Failed to (load|initialize) mod' server.log; then
+            echo "::error::The mod failed to load on a dedicated server"
+            exit 1
+          fi
+          grep -q 'World Map loaded!' server.log
+      - name: Upload server log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dedicated-server-log
+          path: server.log
+          if-no-files-found: ignore
+          retention-days: 7

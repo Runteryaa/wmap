@@ -29,6 +29,22 @@ public class WorldMapClient implements ClientModInitializer {
     private static KeyMapping.Category category;
     private static boolean wasDead = false;
     private static boolean sessionJoined = false;
+    /** Ticks between waypoint label refreshes; labels do not need per-tick updates. */
+    private static final int WAYPOINT_LABEL_UPDATE_INTERVAL = 10;
+    private static int waypointLabelTick;
+    /** Cached label components, keyed by waypoint name, so the text is built once per name. */
+    private static final java.util.Map<String, net.minecraft.network.chat.Component> waypointLabels =
+        new java.util.HashMap<>();
+
+    private static net.minecraft.network.chat.Component waypointLabelComponent(String name) {
+        net.minecraft.network.chat.Component cached = waypointLabels.get(name);
+        if (cached != null) return cached;
+        if (waypointLabels.size() > 256) waypointLabels.clear();
+        net.minecraft.network.chat.Component label = net.minecraft.network.chat.Component.literal(name)
+            .withStyle(net.minecraft.ChatFormatting.GOLD);
+        waypointLabels.put(name, label);
+        return label;
+    }
 
     /**
      * The key category is created lazily: a static initializer that throws would leave the whole
@@ -119,10 +135,13 @@ public class WorldMapClient implements ClientModInitializer {
         // 3D Waypoint Text
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.level == null || client.player == null) return;
-            
+            // Labels only need to follow the player at a human pace. Scanning every rendered
+            // entity and rebuilding their names twenty times a second is pure overhead.
+            if (waypointLabelTick++ % WAYPOINT_LABEL_UPDATE_INTERVAL != 0) return;
+
             String currentDim = client.level.dimension().identifier().toString();
             java.util.Set<Integer> activeWpIds = new java.util.HashSet<>();
-            
+
             for (Waypoint wp : WaypointManager.getWaypoints()) {
                 if (!wp.getDimension().equals(currentDim)) continue;
                 
@@ -134,11 +153,14 @@ public class WorldMapClient implements ClientModInitializer {
                 activeWpIds.add(wpId);
                 
                 double yPos = client.player.getY();
+                net.minecraft.network.chat.Component label = waypointLabelComponent(wp.getName());
                 
                 net.minecraft.world.entity.Entity entity = client.level.getEntity(wpId);
                 if (entity instanceof net.minecraft.world.entity.Display.TextDisplay textDisplay) {
                     textDisplay.setPos(wp.getX() + 0.5, yPos + 1.0, wp.getZ() + 0.5);
-                    textDisplay.setCustomName(net.minecraft.network.chat.Component.literal(wp.getName()).withStyle(net.minecraft.ChatFormatting.GOLD));
+                    if (!label.equals(textDisplay.getCustomName())) {
+                        textDisplay.setCustomName(label);
+                    }
                 } else {
                     net.minecraft.world.entity.EntityType<?> textDisplayType = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getValue(
                         Identifier.fromNamespaceAndPath("minecraft", "text_display")
@@ -146,7 +168,7 @@ public class WorldMapClient implements ClientModInitializer {
                     net.minecraft.world.entity.Display.TextDisplay newDisplay = new net.minecraft.world.entity.Display.TextDisplay(textDisplayType, client.level);
                     newDisplay.setId(wpId);
                     newDisplay.setPos(wp.getX() + 0.5, yPos + 1.0, wp.getZ() + 0.5);
-                    newDisplay.setCustomName(net.minecraft.network.chat.Component.literal(wp.getName()).withStyle(net.minecraft.ChatFormatting.GOLD));
+                    newDisplay.setCustomName(label);
                     newDisplay.setCustomNameVisible(true);
                     
                     // Required for TextDisplay specifically:

@@ -71,7 +71,21 @@ Output jars are written to `build/libs/`. The release workflow renames them to
 Version numbers live in `gradle.properties` (`mod_version` and the default
 dependency versions). Releases are produced by
 `.github/workflows/release.yml` for every push to `main`, building one jar per
-supported Minecraft version.
+supported Minecraft version. Published releases are mirrored to Modrinth by
+`.github/workflows/modrinth-publish.yml`, and
+`.github/workflows/server-smoke-test.yml` starts a real dedicated server to make
+sure the mod still loads without a client.
+
+## Configuration
+
+Client settings live in `config/worldmap.json` and in the map's settings screen.
+Besides the map filters and markers, `lowMemoryMode` lowers the client cache
+limits (region textures and the chunk color cache) for machines with little
+memory. Evicted tiles are read back from the local map files as you pan.
+
+Map data sent over the network is run length encoded, and live chunk updates are
+only broadcast to players within 2048 blocks; everything else is loaded from the
+server's saved map data when a player joins.
 
 ## Documentation
 

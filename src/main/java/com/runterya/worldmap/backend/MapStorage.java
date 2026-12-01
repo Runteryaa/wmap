@@ -46,6 +46,8 @@ public class MapStorage {
     // a miss is served by scanning explorers.dat, which is also where the data lives.
     private final Map<DimensionChunkKey, Set<UUID>> explorers;
     private final Set<String> repairedExplorerFiles = new java.util.HashSet<>();
+    /** Record count after the last explorers.dat compaction, per dimension. */
+    private final Map<String, Long> explorerCompactionBaseline = new java.util.HashMap<>();
     /** Parsed explorers.dat per dimension, reused while the file size is unchanged. */
     private final Map<String, DiscoveredIndex> discoveredIndexes = new java.util.HashMap<>();
     private record DiscoveredIndex(long fileSize, List<ChunkPosition> positions) {}
@@ -222,11 +224,26 @@ public class MapStorage {
                     output.writeLong(record.playerId().getLeastSignificantBits());
                 }
             }
+            compactExplorersIfNeeded(dimension, file);
             return true;
         } catch (IOException exception) {
             LOGGER.error("Could not write explorer records for {}", dimension, exception);
             return false;
         }
+    }
+
+    /**
+     * Explorer records are append-only, so repeated visits can duplicate them. Compact the file
+     * once it has clearly grown, which keeps its size proportional to the explored area.
+     */
+    private void compactExplorersIfNeeded(String dimension, Path file) {
+        long baseline = explorerCompactionBaseline.getOrDefault(dimension, 0L);
+        long updated = com.runterya.worldmap.util.ExplorerFile.compactIfNeeded(file, baseline, 0L);
+        if (updated == baseline) return;
+        explorerCompactionBaseline.put(dimension, updated);
+        // The parsed chunk index was built from the old file; drop it so it is rebuilt.
+        discoveredIndexes.remove(dimension);
+        LOGGER.debug("Compacted explorer records for {} to {} records", dimension, updated);
     }
 
     public synchronized Set<UUID> getExplorers(String dimension, int chunkX, int chunkZ) {

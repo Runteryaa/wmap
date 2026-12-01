@@ -34,6 +34,7 @@ public final class WorldMapConfig {
     private static boolean showPlayers = true;
     private static boolean showWaypoints = true;
     private static boolean showExploredAreas = true;
+    private static boolean lowMemoryMode = false;
     private static NetherMapView netherMapView = NetherMapView.BEDROCK_SURFACE;
     private static int selectedNetherLayerY = Integer.MIN_VALUE;
     private static boolean autoNetherLayer = true;
@@ -80,6 +81,9 @@ public final class WorldMapConfig {
             }
             if (config.has("showExploredAreas") && config.get("showExploredAreas").isJsonPrimitive()) {
                 showExploredAreas = config.get("showExploredAreas").getAsBoolean();
+            }
+            if (config.has("lowMemoryMode") && config.get("lowMemoryMode").isJsonPrimitive()) {
+                lowMemoryMode = config.get("lowMemoryMode").getAsBoolean();
             }
             if (config.has("netherMapView") && config.get("netherMapView").isJsonPrimitive()) {
                 try {
@@ -183,6 +187,21 @@ public final class WorldMapConfig {
         return showExploredAreas;
     }
 
+    /** Trades map cache size for memory, useful on low end machines or huge shared maps. */
+    public static boolean isLowMemoryMode() {
+        return lowMemoryMode;
+    }
+
+    public static void setLowMemoryMode(boolean enabled) {
+        lowMemoryMode = enabled;
+        save();
+        com.runterya.worldmap.client.ClientMapManager.applyMemoryBudget();
+    }
+
+    public static void toggleLowMemoryMode() {
+        setLowMemoryMode(!lowMemoryMode);
+    }
+
     public static NetherMapView netherMapView() {
         return netherMapView;
     }
@@ -247,15 +266,15 @@ public final class WorldMapConfig {
             config.addProperty("showPlayers", showPlayers);
             config.addProperty("showWaypoints", showWaypoints);
             config.addProperty("showExploredAreas", showExploredAreas);
+            config.addProperty("lowMemoryMode", lowMemoryMode);
             config.addProperty("netherMapView", netherMapView.name());
             config.addProperty("autoNetherLayer", autoNetherLayer);
             if (selectedNetherLayerY != Integer.MIN_VALUE) {
                 config.addProperty("selectedNetherLayerY", selectedNetherLayerY);
             }
-            try (Writer writer = Files.newBufferedWriter(CONFIG_FILE)) {
-                com.google.gson.GsonBuilder gson = new com.google.gson.GsonBuilder().setPrettyPrinting();
-                gson.create().toJson(config, writer);
-            }
+            // Write atomically so a crash mid-save cannot leave a truncated worldmap.json.
+            String json = new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(config);
+            com.runterya.worldmap.util.SafeFiles.writeStringAtomically(CONFIG_FILE, json);
         } catch (Exception exception) {
             WorldMapMod.LOGGER.warn("Could not save worldmap.json", exception);
         }

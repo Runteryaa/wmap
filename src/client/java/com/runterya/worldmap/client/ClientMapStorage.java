@@ -45,6 +45,8 @@ public class ClientMapStorage {
     /** Bounded per-dimension dedupe index for explorer appends; the file stays authoritative. */
     private static final int MAX_CACHED_EXPLORER_CHUNKS = 16384;
     private static final Map<String, Map<Long, Set<UUID>>> explorerCache = new HashMap<>();
+    /** Record count after the last explorers.dat compaction, keyed by storage root and dimension. */
+    private static final Map<String, Long> explorerCompactionBaseline = new HashMap<>();
     private record PendingKey(Path root, String dimension, long chunkKey) {}
     private static final class PendingWrite {
         private int[] colors;
@@ -80,6 +82,23 @@ public class ClientMapStorage {
     });
     private record LoadedChunk(long generation, String dimension, int chunkX, int chunkZ,
                                int[] colors, Set<UUID> explorers) {}
+    /** A whole region read back on demand for chunks that were evicted from the chunk cache. */
+    private record LoadedRegion(long generation, String dimension, List<LoadedChunk> chunks) {}
+    private static final BlockingQueue<LoadedRegion> requestedRegions = new ArrayBlockingQueue<>(256);
+    private static final Set<String> pendingRegionRequests = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Regions that turned out to have no saved data, so they are not requested over and over. */
+    private static final Set<String> emptyRegions = java.util.Collections.newSetFromMap(
+        new java.util.LinkedHashMap<String, Boolean>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                return size() > 8192;
+            }
+        });
+    private static final ExecutorService chunkLoader = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "worldmap-client-chunk-loader");
+        thread.setDaemon(true);
+        return thread;
+    });
     private record RegionFile(Path path, String dimension, Path dimensionDirectory,
                               int regionX, int regionZ, int dimensionPriority,
                               long regionDistanceSquared) {}
@@ -120,6 +139,9 @@ public class ClientMapStorage {
     public static void clearCurrentServer() {
         loadGeneration.incrementAndGet();
         loadedChunks.clear();
+        requestedRegions.clear();
+        pendingRegionRequests.clear();
+        emptyRegions.clear();
         flushPendingWrites();
         currentServerId = null;
         explorerCache.clear();
@@ -251,29 +273,30 @@ public class ClientMapStorage {
         try {
             int regionX = Integer.parseInt(parts[1]);
             int regionZ = Integer.parseInt(parts[2]);
-            try (RandomAccessFile file = new RandomAccessFile(region.toFile(), "r")) {
-                long fileLength = file.length();
+            // Read the file sequentially instead of seeking per slot: one pass over the region
+            // instead of two system calls per chunk.
+            try (var input = new java.io.BufferedInputStream(Files.newInputStream(region), 64 * 1024)) {
                 byte[] bytes = new byte[1024];
                 for (int slot = 0; slot < 1024; slot++) {
-                    long offset = (long) slot * 1024;
-                    if (fileLength < offset + 1024) break;
-                    file.seek(offset);
-                    file.readFully(bytes);
-                    ByteBuffer colors = ByteBuffer.wrap(bytes);
-                    boolean discovered = false;
-                    for (int pixel = 0; pixel < 256; pixel++) {
-                        if (colors.getInt() != 0) discovered = true;
-                    }
-                    if (discovered) {
-                        int chunkX = (regionX << 5) | (slot & 31);
-                        int chunkZ = (regionZ << 5) | (slot >> 5);
-                        chunks.add((((long) chunkX) << 32) | (chunkZ & 0xffffffffL));
-                    }
+                    if (input.readNBytes(bytes, 0, bytes.length) < bytes.length) break;
+                    if (!hasMapColor(bytes)) continue;
+                    int chunkX = (regionX << 5) | (slot & 31);
+                    int chunkZ = (regionZ << 5) | (slot >> 5);
+                    chunks.add((((long) chunkX) << 32) | (chunkZ & 0xffffffffL));
                 }
             }
         } catch (IOException | NumberFormatException exception) {
             WorldMapMod.LOGGER.warn("Could not scan map region for statistics: {}", region, exception);
         }
+    }
+
+    /** True when any pixel of the slot is non-zero, i.e. the chunk has map colors. */
+    private static boolean hasMapColor(byte[] slotBytes) {
+        ByteBuffer buffer = ByteBuffer.wrap(slotBytes);
+        for (int offset = 0; offset < slotBytes.length; offset += Long.BYTES) {
+            if (buffer.getLong(offset) != 0L) return true;
+        }
+        return false;
     }
 
     private static Path getDimensionDir(String dimension) {
@@ -425,11 +448,23 @@ public class ClientMapStorage {
                 }
             }
             additions.forEach((chunkKey, ids) -> byChunk.get(chunkKey).addAll(ids));
+            compactExplorersIfNeeded(root, dimension, file);
             return true;
         } catch (IOException exception) {
             WorldMapMod.LOGGER.warn("Could not save map explorers for dimension {}", dimension, exception);
             return false;
         }
+    }
+
+    /** Same append-only growth as the server, so the client compacts its records too. */
+    private static void compactExplorersIfNeeded(Path root, String dimension, Path file) {
+        String key = root + "|" + dimension;
+        long baseline = explorerCompactionBaseline.getOrDefault(key, 0L);
+        long updated = com.runterya.worldmap.util.ExplorerFile.compactIfNeeded(file, baseline, 0L);
+        if (updated == baseline) return;
+        explorerCompactionBaseline.put(key, updated);
+        // Cached dedupe entries stay valid: compaction only removes duplicates.
+        WorldMapMod.LOGGER.debug("Compacted client explorer records for {} to {} records", dimension, updated);
     }
 
     /** Wait for queued writes during disconnect/shutdown so data survives process exit. */
@@ -477,8 +512,117 @@ public class ClientMapStorage {
         boolean singleplayer = currentServerId.startsWith("singleplayer_");
         long generation = loadGeneration.incrementAndGet();
         loadedChunks.clear();
+        requestedRegions.clear();
+        pendingRegionRequests.clear();
         loader.execute(() -> loadSavedMaps(storageDir, activeDimension, centerChunkX, centerChunkZ,
             activeLayerY, singleplayer, singleplayerOwner, generation));
+    }
+
+    /**
+     * Reads one region back from disk because its chunks were evicted from the in-memory cache.
+     * A whole region is read in one pass, so panning across a large map costs one file open per
+     * tile instead of one per chunk. The result is applied on the client thread by
+     * {@link #processLoadedChunks()}.
+     */
+    public static void requestRegion(String dimension, int regionX, int regionZ) {
+        if (currentServerId == null) return;
+        String key = currentServerId + '|' + dimension + '|' + regionX + '|' + regionZ;
+        if (emptyRegions.contains(key)) return;
+        if (!pendingRegionRequests.add(key)) return;
+        long generation = loadGeneration.get();
+        chunkLoader.execute(() -> {
+            try {
+                LoadedRegion region = readRegionFromDisk(dimension, regionX, regionZ, generation);
+                if (region != null && !region.chunks().isEmpty()) {
+                    if (!requestedRegions.offer(region)) {
+                        // The queue is full; the next rebuild asks again.
+                        pendingRegionRequests.remove(key);
+                    }
+                } else {
+                    emptyRegions.add(key);
+                }
+            } finally {
+                pendingRegionRequests.remove(key);
+            }
+        });
+    }
+
+    private static LoadedRegion readRegionFromDisk(String dimension, int regionX, int regionZ, long generation) {
+        Path file = findRegionFile(dimension, regionX, regionZ);
+        if (file == null) return null;
+        Map<Long, Set<UUID>> explorers = readRegionExplorers(dimension, regionX, regionZ);
+        List<LoadedChunk> chunks = new ArrayList<>();
+        try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
+            long fileLength = raf.length();
+            byte[] bytes = new byte[1024];
+            for (int slot = 0; slot < 1024; slot++) {
+                if (generation != loadGeneration.get()) return null;
+                long offset = (long) slot * 1024;
+                if (fileLength < offset + 1024) break;
+                raf.seek(offset);
+                raf.readFully(bytes);
+                ByteBuffer buffer = ByteBuffer.wrap(bytes);
+                int[] colors = new int[256];
+                boolean empty = true;
+                for (int i = 0; i < colors.length; i++) {
+                    colors[i] = buffer.getInt();
+                    if (colors[i] != 0) empty = false;
+                }
+                if (empty) continue;
+                int chunkX = (regionX << 5) | (slot & 31);
+                int chunkZ = (regionZ << 5) | (slot >> 5);
+                long chunkKey = (((long) chunkX) << 32) | (chunkZ & 0xffffffffL);
+                chunks.add(new LoadedChunk(generation, dimension, chunkX, chunkZ, colors,
+                    explorers.getOrDefault(chunkKey, Set.of())));
+            }
+        } catch (IOException exception) {
+            WorldMapMod.LOGGER.warn("Could not read map region {} on demand", file, exception);
+            return null;
+        }
+        return new LoadedRegion(generation, dimension, chunks);
+    }
+
+    /** Explorer records for one region only, so the whole explorers.dat is never kept in memory. */
+    private static Map<Long, Set<UUID>> readRegionExplorers(String dimension, int regionX, int regionZ) {
+        Map<Long, Set<UUID>> byChunk = new HashMap<>();
+        Path directory = dimensionDirectory(dimension);
+        Path file = directory == null ? null : directory.resolve("explorers.dat");
+        if (file == null || !Files.exists(file)) return byChunk;
+        try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {
+            long remaining = Files.size(file);
+            while (remaining >= 24) {
+                long chunkKey = input.readLong();
+                UUID explorer = new UUID(input.readLong(), input.readLong());
+                remaining -= 24;
+                int chunkX = (int) (chunkKey >> 32);
+                int chunkZ = (int) chunkKey;
+                if ((chunkX >> 5) != regionX || (chunkZ >> 5) != regionZ) continue;
+                byChunk.computeIfAbsent(chunkKey, ignored -> new HashSet<>()).add(explorer);
+            }
+        } catch (IOException exception) {
+            WorldMapMod.LOGGER.warn("Could not read explorer records on demand", exception);
+        }
+        return byChunk;
+    }
+
+    private static Path dimensionDirectory(String dimension) {
+        if (currentServerId == null) return null;
+        String encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(dimension.getBytes(StandardCharsets.UTF_8));
+        return getStorageDir().resolve("dim_" + encoded);
+    }
+
+    private static Path findRegionFile(String dimension, int regionX, int regionZ) {
+        if (currentServerId == null) return null;
+        String name = "r." + regionX + "." + regionZ + ".map";
+        Path modern = dimensionDirectory(dimension).resolve(name);
+        if (Files.exists(modern)) return modern;
+        // Older single-player archives stored the overworld regions at the storage root.
+        if ("minecraft:overworld".equals(dimension)) {
+            Path legacy = getStorageDir().resolve(name);
+            if (Files.exists(legacy)) return legacy;
+        }
+        return null;
     }
 
     /**
@@ -497,6 +641,15 @@ public class ClientMapStorage {
                     chunk.colors(), chunk.explorers());
             }
             if (System.nanoTime() >= deadline) break;
+        }
+        // On-demand region reads also respect the per-tick budget so panning never stalls.
+        LoadedRegion region;
+        while (System.nanoTime() < deadline && (region = requestedRegions.poll()) != null) {
+            if (region.generation() != generation) continue;
+            for (LoadedChunk chunk : region.chunks()) {
+                ClientMapManager.receiveDiskUpdate(chunk.dimension(), chunk.chunkX(), chunk.chunkZ(),
+                    chunk.colors(), chunk.explorers());
+            }
         }
     }
 

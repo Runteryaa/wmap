@@ -24,6 +24,23 @@ public class WaypointManager {
     private static List<Waypoint> waypoints = new ArrayList<>();
     private static List<Waypoint> globalWaypoints = new ArrayList<>();
     private static boolean serverWaypointSharingAvailable;
+    /**
+     * Combined, world-filtered view of both lists. {@link #getWaypoints()} is called several
+     * times per frame and once per tick, so rebuilding and filtering the list every time shows up
+     * in profiles on worlds with many waypoints. The cache is dropped whenever either list or the
+     * active world changes.
+     */
+    private static List<Waypoint> cachedView = List.of();
+    private static boolean cachedViewValid;
+    private static String cachedViewWorldId;
+    private static int cachedViewGeneration;
+    private static int waypointGeneration;
+
+    /** Marks the combined view stale after any change to the local or shared lists. */
+    private static void invalidateView() {
+        waypointGeneration++;
+        cachedViewValid = false;
+    }
 
     public static void load() {
         if (WAYPOINTS_FILE.exists()) {
@@ -33,6 +50,7 @@ public class WaypointManager {
                     Files.readString(WAYPOINTS_FILE.toPath(), StandardCharsets.UTF_8), listType);
                 if (loaded != null) {
                     waypoints = loaded;
+                    invalidateView();
                 }
             } catch (Exception e) {
                 LOGGER.warn("Could not read world map waypoints from {}", WAYPOINTS_FILE, e);
@@ -41,6 +59,7 @@ public class WaypointManager {
     }
 
     public static void save() {
+        invalidateView();
         try {
             SafeFiles.writeStringAtomically(WAYPOINTS_FILE.toPath(), GSON.toJson(waypoints));
         } catch (Exception e) {
@@ -136,6 +155,7 @@ public class WaypointManager {
         wp.setGlobal(true);
         wp.setWorldId(ClientMapStorage.getWaypointWorldId());
         globalWaypoints.add(wp);
+        invalidateView();
     }
 
     public static void replaceGlobalWaypoints(List<Waypoint> syncedWaypoints) {
@@ -143,10 +163,12 @@ public class WaypointManager {
         for (Waypoint waypoint : syncedWaypoints) {
             addGlobalWaypoint(waypoint);
         }
+        invalidateView();
     }
     
     public static void clearGlobalWaypoints() {
         globalWaypoints.clear();
+        invalidateView();
     }
 
     public static void applyGlobalWaypointOwners(
@@ -164,10 +186,20 @@ public class WaypointManager {
 
     public static List<Waypoint> getWaypoints() {
         String currentWorldId = ClientMapStorage.getWaypointWorldId();
-        List<Waypoint> all = new ArrayList<>(waypoints);
+        // World id is null before a world is joined; the filter below handles that.
+        if (cachedViewValid && cachedViewGeneration == waypointGeneration
+            && java.util.Objects.equals(cachedViewWorldId, currentWorldId)) {
+            return cachedView;
+        }
+        List<Waypoint> all = new ArrayList<>(waypoints.size() + globalWaypoints.size());
+        all.addAll(waypoints);
         all.addAll(globalWaypoints);
         all.removeIf(waypoint -> !waypoint.getWorldId().equals(currentWorldId));
-        return all;
+        cachedView = List.copyOf(all);
+        cachedViewWorldId = currentWorldId;
+        cachedViewGeneration = waypointGeneration;
+        cachedViewValid = true;
+        return cachedView;
     }
 
     /** Assign older, unscoped local waypoints to the first world they are opened in. */

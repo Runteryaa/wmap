@@ -44,4 +44,6 @@ replay_*.log
 *agy.bat
 wiki.md
 logs/
+server.log
+server-smoke.log
 

@@ -23,7 +23,7 @@ public final class WorldMapConfigScreen extends Screen {
     private static final int PLAYER_PICKER_HEIGHT = 220;
     private static final int PLAYER_PICKER_ROW_HEIGHT = 22;
     private static final int PLAYER_PICKER_VISIBLE_ROWS = 6;
-    private static final int SETTINGS_CONTENT_BOTTOM = 548;
+    private static final int SETTINGS_CONTENT_BOTTOM = 630;
     private final Screen parent;
     private Button explorationFilterButton;
     private Button explorerSelectButton;
@@ -33,6 +33,7 @@ public final class WorldMapConfigScreen extends Screen {
     private Button playersButton;
     private Button waypointsButton;
     private Button statisticsButton;
+    private Button lowMemoryButton;
     private Button deleteAllWaypointsButton;
     private Button doneButton;
     private boolean playerPickerOpen;
@@ -96,7 +97,12 @@ public final class WorldMapConfigScreen extends Screen {
 
         this.deleteAllWaypointsButton = this.addRenderableWidget(Button.builder(
             Localization.component("settings.delete_waypoints"), button -> this.confirmingBulkDelete = true
-        ).bounds(buttonLeft, panelTop + 520 - this.settingsScroll, buttonWidth, 22).build());
+        ).bounds(buttonLeft, panelTop + 602 - this.settingsScroll, buttonWidth, 22).build());
+
+        this.lowMemoryButton = this.addRenderableWidget(Button.builder(lowMemoryLabel(), button -> {
+            WorldMapConfig.toggleLowMemoryMode();
+            button.setMessage(lowMemoryLabel());
+        }).bounds(buttonLeft, panelTop + 520 - this.settingsScroll, buttonWidth, 22).build());
 
         this.doneButton = this.addRenderableWidget(Button.builder(Localization.component("settings.done"), button -> closeSettings())
             .bounds(this.width / 2 - 100, panelTop + panelHeight - 32, 200, 22).build());
@@ -135,9 +141,12 @@ public final class WorldMapConfigScreen extends Screen {
         graphics.text(this.font, Localization.text("settings.statistics"), panelLeft + 18, panelTop + 418 - offset, 0xFFFFFFFF, true);
         graphics.text(this.font, Localization.text("settings.statistics_description"),
             panelLeft + 18, panelTop + 433 - offset, 0xFFB8B8B8, true);
-        graphics.text(this.font, Localization.text("settings.delete_waypoints"), panelLeft + 18, panelTop + 488 - offset, 0xFFFF9999, true);
-        graphics.text(this.font, Localization.text("settings.delete_waypoints_description"),
+        graphics.text(this.font, Localization.text("settings.performance"), panelLeft + 18, panelTop + 488 - offset, 0xFFFFFFFF, true);
+        graphics.text(this.font, Localization.text("settings.performance_description"),
             panelLeft + 18, panelTop + 503 - offset, 0xFFB8B8B8, true);
+        graphics.text(this.font, Localization.text("settings.delete_waypoints"), panelLeft + 18, panelTop + 570 - offset, 0xFFFF9999, true);
+        graphics.text(this.font, Localization.text("settings.delete_waypoints_description"),
+            panelLeft + 18, panelTop + 585 - offset, 0xFFB8B8B8, true);
         super.extractRenderState(graphics, mouseX, mouseY, partialTick);
         graphics.disableScissor();
         this.doneButton.extractRenderState(graphics, mouseX, mouseY, partialTick);
@@ -167,7 +176,8 @@ public final class WorldMapConfigScreen extends Screen {
         this.playersButton.setY(panelTop + 356 - this.settingsScroll);
         this.waypointsButton.setY(panelTop + 382 - this.settingsScroll);
         this.statisticsButton.setY(panelTop + 450 - this.settingsScroll);
-        this.deleteAllWaypointsButton.setY(panelTop + 520 - this.settingsScroll);
+        this.lowMemoryButton.setY(panelTop + 520 - this.settingsScroll);
+        this.deleteAllWaypointsButton.setY(panelTop + 602 - this.settingsScroll);
         this.doneButton.setY(panelTop + panelHeight() - 32);
         this.waypointActionButton.setX(buttonLeft);
         this.languageButton.setX(buttonLeft);
@@ -187,6 +197,8 @@ public final class WorldMapConfigScreen extends Screen {
         this.languageButton.setWidth(buttonWidth);
         this.deleteAllWaypointsButton.setX(buttonLeft);
         this.deleteAllWaypointsButton.setWidth(buttonWidth);
+        this.lowMemoryButton.setX(buttonLeft);
+        this.lowMemoryButton.setWidth(buttonWidth);
     }
 
     private void closeSettings() {
@@ -203,6 +215,7 @@ public final class WorldMapConfigScreen extends Screen {
         this.playersButton.setMessage(playersLabel());
         this.waypointsButton.setMessage(waypointsLabel());
         this.statisticsButton.setMessage(Localization.component("settings.statistics"));
+        this.lowMemoryButton.setMessage(lowMemoryLabel());
         this.deleteAllWaypointsButton.setMessage(Localization.component("settings.delete_waypoints"));
         this.doneButton.setMessage(Localization.component("settings.done"));
     }
@@ -341,8 +354,12 @@ public final class WorldMapConfigScreen extends Screen {
         return Localization.component("settings.language", Localization.component(languageKey));
     }
 
-    private static Component exploredAreasLabel() {
-        return Localization.component("settings.explored_map", Localization.component(
+    private static Component lowMemoryLabel() {
+        return Localization.component("settings.low_memory", Localization.component(
+            WorldMapConfig.isLowMemoryMode() ? "settings.on" : "settings.off"));
+    }
+
+    private static Component exploredAreasLabel() {        return Localization.component("settings.explored_map", Localization.component(
             WorldMapConfig.showExploredAreas() ? "settings.shown" : "settings.hidden"));
     }
 

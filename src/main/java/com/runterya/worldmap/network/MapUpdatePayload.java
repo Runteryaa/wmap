@@ -1,5 +1,6 @@
 package com.runterya.worldmap.network;
 
+import com.runterya.worldmap.util.ColorRle;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
@@ -19,9 +20,8 @@ public record MapUpdatePayload(String dimension, int chunkX, int chunkZ, int[] c
             for (UUID explorer : payload.explorers()) {
                 buf.writeUUID(explorer);
             }
-            for (int color : payload.colors()) {
-                buf.writeInt(color);
-            }
+            // Run length encoded: one chunk is usually a handful of colors instead of 1 KB.
+            buf.writeByteArray(ColorRle.encode(payload.colors()));
         },
         buf -> {
             String dimension = buf.readUtf();
@@ -33,11 +33,7 @@ public record MapUpdatePayload(String dimension, int chunkX, int chunkZ, int[] c
             }
             List<UUID> explorers = new ArrayList<>(explorerCount);
             for (int i = 0; i < explorerCount; i++) explorers.add(buf.readUUID());
-            int[] colors = new int[256];
-            for (int i = 0; i < 256; i++) {
-                colors[i] = buf.readInt();
-            }
-            return new MapUpdatePayload(dimension, cx, cz, colors, explorers);
+            return new MapUpdatePayload(dimension, cx, cz, ColorRle.decode(buf.readByteArray()), explorers);
         }
     );
 

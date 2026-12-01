@@ -27,11 +27,13 @@ public class ClientMapManager {
     /** Regions that have map data, even while their texture is evicted. */
     private static final Set<DimensionRegionKey> regionsWithData = ConcurrentHashMap.newKeySet();
     /**
-     * Upper bound for cached region textures. Each one holds a 512x512 image plus its GPU
-     * texture (about 2 MB), so an unbounded cache grows with every place the player visits.
+     * Region textures are a cache over the received map data. The limit comes from
+     * {@link ClientMemoryBudget}; each texture holds a 512x512 image plus its GPU copy.
      */
-    private static final int MAX_REGION_TEXTURES = 128;
     private static long regionUseClock = 0L;
+    /** Viewport that region textures were last built for, and whether new data invalidated it. */
+    private static String lastViewportKey;
+    private static boolean regionsDirty = true;
     private static List<PlayerPos> otherPlayers = Collections.emptyList();
     private static final Queue<LevelChunk> pendingChunks = new ConcurrentLinkedQueue<>();
     private static final Set<LevelChunk> pendingChunkSet = ConcurrentHashMap.newKeySet();
@@ -39,7 +41,20 @@ public class ClientMapManager {
     private static final Map<Long, LevelChunk> loadedChunks = new ConcurrentHashMap<>();
     /** Chunks resolved from this client's actual loaded world and tint resources. */
     private static final Set<DimensionChunkKey> locallyResolvedChunks = ConcurrentHashMap.newKeySet();
-    private static final Map<DimensionChunkKey, ChunkData> chunkData = new ConcurrentHashMap<>();
+    /**
+     * Map colors per chunk. This is a bounded cache over the data on disk: an evicted chunk is
+     * requested from {@link ClientMapStorage} again when a region that contains it is rebuilt.
+     */
+    private static final Map<DimensionChunkKey, ChunkData> chunkData =
+        new java.util.LinkedHashMap<>(4096, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<DimensionChunkKey, ChunkData> eldest) {
+                if (size() <= ClientMemoryBudget.maxCachedChunks()) return false;
+                // Keep the "locally resolved" marker in sync so it cannot grow forever either.
+                locallyResolvedChunks.remove(eldest.getKey());
+                return true;
+            }
+        };
     /**
      * Last colors sent to the server. Only used to suppress duplicate reports, so the oldest
      * entries can be dropped; a dropped chunk is simply reported again if it changes.
@@ -72,6 +87,20 @@ public class ClientMapManager {
         chunkData.clear();
         lastReportedColors.clear();
         lastNetherLayerY = Integer.MIN_VALUE;
+        lastViewportKey = null;
+        regionsDirty = true;
+    }
+
+    /** Applies a new memory limit right away instead of waiting for the next eviction. */
+    public static void applyMemoryBudget() {
+        evictIdleRegions();
+        while (chunkData.size() > ClientMemoryBudget.maxCachedChunks()) {
+            java.util.Iterator<Map.Entry<DimensionChunkKey, ChunkData>> iterator = chunkData.entrySet().iterator();
+            if (!iterator.hasNext()) break;
+            locallyResolvedChunks.remove(iterator.next().getKey());
+            iterator.remove();
+        }
+        regionsDirty = true;
     }
 
     /** Queue a client-loaded chunk for vanilla-tinted map extraction. */
@@ -224,6 +253,7 @@ public class ClientMapManager {
         RegionTexture region = regions.computeIfAbsent(regionPos, key -> new RegionTexture(key, dimension));
         region.updateChunk(chunkX & 31, chunkZ & 31, colors);
         region.lastUsed = ++regionUseClock;
+        regionsDirty = true;
     }
 
     private static long regionKey(int regionX, int regionZ) {
@@ -232,7 +262,11 @@ public class ClientMapManager {
 
     /**
      * Creates textures for the map regions inside the viewport that have data but were evicted.
-     * Region textures are only a cache; {@code chunkData} is the source they are rebuilt from.
+     * Region textures are only a cache; {@code chunkData} (and, on a miss, the disk) is the
+     * source they are rebuilt from.
+     *
+     * <p>Called every frame, so the work is skipped while the viewport and the data are
+     * unchanged. Scrolling across the map rebuilds only the tiles that scrolled in.
      */
     public static void ensureRegionsForViewport(String dimension, int minRegionX, int maxRegionX,
                                                 int minRegionZ, int maxRegionZ) {
@@ -242,6 +276,11 @@ public class ClientMapManager {
         // A zoomed-out map can span thousands of regions. Rebuilding all of them at once would
         // spike memory, so only the tiles that already exist are drawn in that case.
         if (columns <= 0 || rows <= 0 || columns * rows > 4096) return;
+        String viewportKey = dimension + '|' + minRegionX + '|' + maxRegionX + '|' + minRegionZ + '|' + maxRegionZ;
+        if (!regionsDirty && viewportKey.equals(lastViewportKey)) return;
+        lastViewportKey = viewportKey;
+        regionsDirty = false;
+
         Map<ChunkPos, RegionTexture> regions = regionsByDimension.get(dimension);
         for (int regionX = minRegionX; regionX <= maxRegionX; regionX++) {
             for (int regionZ = minRegionZ; regionZ <= maxRegionZ; regionZ++) {
@@ -253,18 +292,30 @@ public class ClientMapManager {
         }
     }
 
+    /** Rebuilds one region from the chunk cache, requesting missing chunks from disk. */
     private static void createRegionFromData(String dimension, int regionX, int regionZ) {
         Map<ChunkPos, RegionTexture> regions = regionsByDimension.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
         RegionTexture region = regions.computeIfAbsent(new ChunkPos(regionX, regionZ),
             key -> new RegionTexture(key, dimension));
         int baseChunkX = regionX * 32;
         int baseChunkZ = regionZ * 32;
+        boolean requestedFromDisk = false;
         for (int localZ = 0; localZ < 32; localZ++) {
             for (int localX = 0; localX < 32; localX++) {
-                ChunkData data = chunkData.get(new DimensionChunkKey(dimension,
-                    chunkKey(baseChunkX + localX, baseChunkZ + localZ)));
+                int chunkX = baseChunkX + localX;
+                int chunkZ = baseChunkZ + localZ;
+                ChunkData data = chunkData.get(new DimensionChunkKey(dimension, chunkKey(chunkX, chunkZ)));
+                if (data == null) {
+                    // Evicted from the cache. Read the whole region back in the background once;
+                    // when it arrives, receiveDiskUpdate repaints these chunks into this region.
+                    if (!requestedFromDisk) {
+                        ClientMapStorage.requestRegion(dimension, regionX, regionZ);
+                        requestedFromDisk = true;
+                    }
+                    continue;
+                }
                 // Empty image pixels are already transparent, so hidden chunks are skipped.
-                if (data == null || !isVisible(data.explorers())) continue;
+                if (!isVisible(data.explorers())) continue;
                 region.updateChunk(localX, localZ, data.colors());
             }
         }
@@ -278,18 +329,20 @@ public class ClientMapManager {
 
     /** Drops the least recently used region textures once the cache exceeds its limit. */
     public static void evictIdleRegions() {
+        int limit = ClientMemoryBudget.maxRegionTextures();
         int total = 0;
         for (Map<ChunkPos, RegionTexture> regions : regionsByDimension.values()) {
             total += regions.size();
         }
-        if (total <= MAX_REGION_TEXTURES) return;
+        if (total <= limit) return;
+        regionsDirty = true;
 
         List<RegionTexture> all = new java.util.ArrayList<>(total);
         for (Map<ChunkPos, RegionTexture> regions : regionsByDimension.values()) {
             all.addAll(regions.values());
         }
         all.sort(java.util.Comparator.comparingLong(region -> region.lastUsed));
-        int removeCount = total - MAX_REGION_TEXTURES;
+        int removeCount = total - limit;
         for (int index = 0; index < removeCount && index < all.size(); index++) {
             RegionTexture region = all.get(index);
             Map<ChunkPos, RegionTexture> owner = regionsByDimension.get(region.dimension);
@@ -359,16 +412,16 @@ public class ClientMapManager {
         return data == null ? null : data.colors();
     }
 
+    /**
+     * Rebuilds the visible map after a display setting changed (layer filter, explored areas
+     * toggle). Only the textures are dropped; the next frame recreates just the viewport, so a
+     * layer switch no longer builds a texture for every chunk the client has ever seen.
+     */
     public static void refreshLayer() {
         regionsByDimension.values().forEach(regions -> regions.values().forEach(RegionTexture::close));
         regionsByDimension.clear();
-        chunkData.forEach((key, data) -> {
-            if (isVisible(data.explorers())) {
-                int chunkX = (int) (key.chunkKey() >> 32);
-                int chunkZ = (int) key.chunkKey();
-                renderChunk(key.dimension(), chunkX, chunkZ, data.colors());
-            }
-        });
+        lastViewportKey = null;
+        regionsDirty = true;
     }
 
     private static boolean isVisible(Set<UUID> explorers) {

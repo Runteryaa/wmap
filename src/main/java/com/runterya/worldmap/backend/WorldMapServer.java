@@ -86,6 +86,8 @@ public class WorldMapServer {
     private static final int MAX_BLOCK_Y = 4096;
     private static final int MAX_WAYPOINT_EDITS_PER_MINUTE = 60;
     private static final int MAX_CHUNK_REPORTS_PER_SECOND = 200;
+    /** Live chunk updates only go to players within this many chunks (2048 blocks). */
+    private static final int MAX_LIVE_UPDATE_CHUNK_DISTANCE = 128;
     private static final long WAYPOINT_WINDOW_MILLIS = 60_000L;
     private static final long CHUNK_REPORT_WINDOW_MILLIS = 1_000L;
     private static final Map<UUID, RateWindow> waypointEditRates = new ConcurrentHashMap<>();
@@ -674,12 +676,23 @@ public class WorldMapServer {
         if (MODDED_PLAYERS.isEmpty()) return;
         MapUpdatePayload payload = new MapUpdatePayload(dimension, chunkX, chunkZ, colors, List.copyOf(explorers));
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (MODDED_PLAYERS.contains(player.getUUID())) {
-                MapSyncTransfer transfer = mapTransfers.get(player.getUUID());
-                if (transfer == null || !transfer.promoteUpdate(payload)) {
-                    ServerPlayNetworking.send(player, payload);
-                }
+            if (!MODDED_PLAYERS.contains(player.getUUID())) continue;
+            // Only live-stream changes near a player. Everything else is already on disk and the
+            // player receives it when they next join, so a busy server does not fan every chunk
+            // out to every player, including ones in another dimension.
+            if (!isNearby(player, dimension, chunkX, chunkZ)) continue;
+            MapSyncTransfer transfer = mapTransfers.get(player.getUUID());
+            if (transfer == null || !transfer.promoteUpdate(payload)) {
+                ServerPlayNetworking.send(player, payload);
             }
         }
+    }
+
+    private static boolean isNearby(ServerPlayer player, String dimension, int chunkX, int chunkZ) {
+        String playerDimension = player.level().dimension().identifier().toString();
+        if (!playerDimension.equals(dimension)) return false;
+        long dx = (long) player.chunkPosition().x() - chunkX;
+        long dz = (long) player.chunkPosition().z() - chunkZ;
+        return dx * dx + dz * dz <= (long) MAX_LIVE_UPDATE_CHUNK_DISTANCE * MAX_LIVE_UPDATE_CHUNK_DISTANCE;
     }
 }

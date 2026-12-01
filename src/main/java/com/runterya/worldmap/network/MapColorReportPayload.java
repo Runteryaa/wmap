@@ -1,5 +1,6 @@
 package com.runterya.worldmap.network;
 
+import com.runterya.worldmap.util.ColorRle;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
@@ -13,19 +14,14 @@ public record MapColorReportPayload(String dimension, int chunkX, int chunkZ, in
             buf.writeUtf(payload.dimension());
             buf.writeInt(payload.chunkX());
             buf.writeInt(payload.chunkZ());
-            for (int color : payload.colors()) {
-                buf.writeInt(color);
-            }
+            // Run length encoded: see ColorRle. This halves the report size on average.
+            buf.writeByteArray(ColorRle.encode(payload.colors()));
         },
         buf -> {
             String dimension = buf.readUtf();
             int cx = buf.readInt();
             int cz = buf.readInt();
-            int[] colors = new int[256];
-            for (int i = 0; i < colors.length; i++) {
-                colors[i] = buf.readInt();
-            }
-            return new MapColorReportPayload(dimension, cx, cz, colors);
+            return new MapColorReportPayload(dimension, cx, cz, ColorRle.decode(buf.readByteArray()));
         }
     );
 
