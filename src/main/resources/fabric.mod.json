@@ -35,6 +35,7 @@
     "fabric-api": "*"
   },
   "suggests": {
-    "modmenu": "*"
+    "modmenu": "*",
+    "hotwire": "*"
   }
 }

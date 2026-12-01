@@ -20,6 +20,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
 import java.lang.reflect.Type;
+import com.runterya.worldmap.WorldMapMod;
 import com.runterya.worldmap.network.AddGlobalWaypointPayload;
 import com.runterya.worldmap.network.SyncGlobalWaypointsPayload;
 
@@ -46,6 +47,7 @@ public class WorldMapServer {
     
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static File globalWaypointsFile;
+    private static MinecraftServer sessionServer;
     private static final List<SyncGlobalWaypointsPayload.GlobalWaypoint> globalWaypoints = new ArrayList<>();
 
     /** Background thread for disk I/O so it doesn't block the server thread. */
@@ -276,34 +278,71 @@ public class WorldMapServer {
             lastPlayerDimension.remove(handler.getPlayer().getUUID());
         });
 
-        ServerLifecycleEvents.SERVER_STARTING.register(server -> {
-            clientTintedChunks.clear();
-            lastChunkView.clear();
-            lastPlayerDimension.clear();
-            Path worldDir = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
-            storage = new MapStorage(worldDir.resolve("worldmap").resolve("global"));
-            
-            globalWaypointsFile = worldDir.resolve("worldmap").resolve("global_waypoints.json").toFile();
-            globalWaypoints.clear();
-            loadGlobalWaypoints();
-        });
+        ServerLifecycleEvents.SERVER_STARTING.register(WorldMapServer::startSession);
 
         ServerTickEvents.END_SERVER_TICK.register(WorldMapServer::tick);
-        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
-            MapStorage activeStorage = storage;
-            if (activeStorage != null) {
-                try {
-                    ioExecutor.submit(() -> {
-                        for (int batch = 0; batch < 32 && activeStorage.hasPendingWrites(); batch++) {
-                            activeStorage.flushPending();
-                        }
-                    }).get(10, TimeUnit.SECONDS);
-                } catch (Exception exception) {
-                    System.err.println("Timed out flushing world map data during server shutdown");
-                    exception.printStackTrace();
-                }
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> stopSession());
+    }
+
+    /**
+     * Opens the map session for this world.
+     *
+     * <p>Also called when the mod starts late (a mod added live, or turned back on), where the
+     * {@code SERVER_STARTING} event is never fired again. Repeating it for a running session is a
+     * no-op so a replayed event cannot replace the storage under live players.
+     */
+    public static void startSession(MinecraftServer server) {
+        if (storage != null && sessionServer == server) {
+            return;
+        }
+        clientTintedChunks.clear();
+        lastChunkView.clear();
+        lastPlayerDimension.clear();
+        tickCount = 0;
+        Path worldDir = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+        storage = new MapStorage(worldDir.resolve("worldmap").resolve("global"));
+
+        globalWaypointsFile = worldDir.resolve("worldmap").resolve("global_waypoints.json").toFile();
+        globalWaypoints.clear();
+        loadGlobalWaypoints();
+        sessionServer = server;
+    }
+
+    /**
+     * Drops every reference this session holds to the world so turning the mod off leaves nothing
+     * behind, and flushes what is still queued. Late callbacks compare against {@code storage},
+     * which is cleared here, so they become no-ops.
+     */
+    public static void stopSession() {
+        MapStorage activeStorage = storage;
+        storage = null;
+        sessionServer = null;
+
+        if (activeStorage != null) {
+            try {
+                ioExecutor.submit(() -> {
+                    for (int batch = 0; batch < 32 && activeStorage.hasPendingWrites(); batch++) {
+                        activeStorage.flushPending();
+                    }
+                }).get(5, TimeUnit.SECONDS);
+            } catch (Exception exception) {
+                WorldMapMod.LOGGER.warn("Timed out flushing world map data during server shutdown", exception);
             }
-        });
+        }
+
+        MODDED_PLAYERS.clear();
+        mapTransfers.clear();
+        lastChunkView.clear();
+        lastPlayerDimension.clear();
+        clientTintedChunks.clear();
+        globalWaypoints.clear();
+        globalWaypointsFile = null;
+        tickCount = 0;
+    }
+
+    /** Whether a world session is currently open for this mod. */
+    public static boolean hasSession() {
+        return storage != null;
     }
 
     private static int findGlobalWaypoint(String id) {

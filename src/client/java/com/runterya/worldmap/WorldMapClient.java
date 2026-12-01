@@ -26,11 +26,22 @@ import net.minecraft.resources.Identifier;
 public class WorldMapClient implements ClientModInitializer {
     private static KeyMapping mapKeyBinding;
     private static KeyMapping waypointKeyBinding;
+    private static KeyMapping.Category category;
     private static boolean wasDead = false;
+    private static boolean sessionJoined = false;
 
-    public static final KeyMapping.Category CATEGORY = KeyMapping.Category.register(
-        Identifier.fromNamespaceAndPath(WorldMapMod.MOD_ID, "category_keys")
-    );
+    /**
+     * The key category is created lazily: a static initializer that throws would leave the whole
+     * client entrypoint unusable, and categories can only be registered once the client is up.
+     */
+    private static KeyMapping.Category category() {
+        if (category == null) {
+            category = KeyMapping.Category.register(
+                Identifier.fromNamespaceAndPath(WorldMapMod.MOD_ID, "category_keys")
+            );
+        }
+        return category;
+    }
 
     @Override
     public void onInitializeClient() {
@@ -38,9 +49,14 @@ public class WorldMapClient implements ClientModInitializer {
 
         WorldMapConfig.load();
 
-        mapKeyBinding = ClientPlatform.createKeyMapping("key.worldmap.open", true, CATEGORY);
-
-        waypointKeyBinding = ClientPlatform.createKeyMapping("key.worldmap.add_waypoint", false, CATEGORY);
+        // A key binding is a convenience: if this game version cannot build one, the map itself must
+        // still work (the buttons in the GUI do the same thing).
+        try {
+            mapKeyBinding = ClientPlatform.createKeyMapping("key.worldmap.open", true, category());
+            waypointKeyBinding = ClientPlatform.createKeyMapping("key.worldmap.add_waypoint", false, category());
+        } catch (RuntimeException e) {
+            WorldMapMod.LOGGER.warn("WorldMap could not register its key bindings; use the map screen instead", e);
+        }
 
         WaypointManager.load();
         WaypointBeaconBeamRenderer.initialize();
@@ -150,31 +166,18 @@ public class WorldMapClient implements ClientModInitializer {
             }
         });
 
-        net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.JOIN.register((handler, sender, cl) -> {
-            ClientMapStorage.setCurrentServer();
-            WaypointManager.bindLegacyWaypointsToCurrentWorld();
-            WaypointManager.clearGlobalWaypoints();
-            WaypointManager.setServerWaypointSharingAvailable(
-                ClientPlayNetworking.canSend(com.runterya.worldmap.network.AddGlobalWaypointPayload.ID)
-            );
-            cl.execute(() -> {
-                ClientMapManager.clear();
-                ClientMapManager.queueLoadedChunks();
-                ClientMapStorage.loadAllIntoManager();
-            });
-            if (net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.canSend(HandshakePayload.ID)) {
-                net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.send(new HandshakePayload());
-            }
-        });
+        net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.JOIN.register((handler, sender, cl) ->
+            joinSession(cl));
 
-        net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT.register((handler, cl) -> {
-            ClientMapManager.clear();
-            ClientMapManager.forgetLoadedChunks();
-            ClientMapStorage.clearCurrentServer();
-            WaypointManager.clearGlobalWaypoints();
-            WaypointManager.setServerWaypointSharingAvailable(false);
-            wasDead = false;
-        });
+        net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT.register((handler, cl) ->
+            leaveSession(cl));
+
+        // Hotwire can start a mod in the middle of a session (a mod added live, or turned back on
+        // after its registrations came back) without firing SERVER_STARTING or JOIN again. This
+        // listener is replayed for those starts, so it catches the session up when the mod is
+        // started while a world is already open.
+        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents.CLIENT_STARTED.register(
+            WorldMapClient::bootstrapRunningSession);
 
         net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(com.runterya.worldmap.network.SyncGlobalWaypointsPayload.ID, (payload, ctx) -> {
             ctx.client().execute(() -> {
@@ -216,6 +219,80 @@ public class WorldMapClient implements ClientModInitializer {
                 ClientMapManager.updatePlayerPositions(payload.positions());
             });
         });
+    }
+
+    private static void joinSession(net.minecraft.client.Minecraft client) {
+        // Hotwire can replay both CLIENT_STARTED and JOIN when a mod starts late, so this may run
+        // twice for the same world. Only the first call does the work.
+        if (sessionJoined && ClientMapStorage.getCurrentServerId() != null) {
+            return;
+        }
+        sessionJoined = true;
+        ClientMapStorage.setCurrentServer();
+        WaypointManager.bindLegacyWaypointsToCurrentWorld();
+        WaypointManager.clearGlobalWaypoints();
+        WaypointManager.setServerWaypointSharingAvailable(
+            ClientPlayNetworking.canSend(com.runterya.worldmap.network.AddGlobalWaypointPayload.ID)
+        );
+        client.execute(() -> {
+            ClientMapManager.clear();
+            ClientMapManager.queueLoadedChunks();
+            ClientMapStorage.loadAllIntoManager();
+        });
+        if (ClientPlayNetworking.canSend(HandshakePayload.ID)) {
+            ClientPlayNetworking.send(new HandshakePayload());
+        }
+    }
+
+    private static void leaveSession(net.minecraft.client.Minecraft client) {
+        sessionJoined = false;
+        ClientMapManager.clear();
+        ClientMapManager.forgetLoadedChunks();
+        ClientMapStorage.clearCurrentServer();
+        WaypointManager.clearGlobalWaypoints();
+        WaypointManager.setServerWaypointSharingAvailable(false);
+        wasDead = false;
+
+        // Waypoint labels are client-side entities this mod adds to the level. Once the map is not
+        // running nothing updates them, so they would stay frozen in the world.
+        discardWaypointDisplays(client);
+        closeOwnScreen(client);
+    }
+
+    /**
+     * Catches a start that happens while a world is already open. Normal launches reach this
+     * before any world exists, so it does nothing then; the JOIN and SERVER_STARTING listeners
+     * handle the regular path.
+     */
+    private static void bootstrapRunningSession(net.minecraft.client.Minecraft client) {
+        net.minecraft.server.MinecraftServer server = client.getSingleplayerServer();
+        if (server != null && server.isRunning()) {
+            com.runterya.worldmap.backend.WorldMapServer.startSession(server);
+        }
+        if (client.level != null && client.getConnection() != null) {
+            joinSession(client);
+        }
+    }
+
+    private static void discardWaypointDisplays(net.minecraft.client.Minecraft client) {
+        if (client.level == null) return;
+        for (net.minecraft.world.entity.Entity entity : client.level.entitiesForRendering()) {
+            if (entity instanceof net.minecraft.world.entity.Display.TextDisplay && entity.getId() <= -1000) {
+                entity.discard();
+            }
+        }
+    }
+
+    private static void closeOwnScreen(net.minecraft.client.Minecraft client) {
+        if (ClientPlatform.isScreen(client, com.runterya.worldmap.gui.WorldMapScreen.class)
+            || ClientPlatform.isScreen(client, com.runterya.worldmap.gui.WorldMapConfigScreen.class)
+            || ClientPlatform.isScreen(client, com.runterya.worldmap.gui.WaypointAddScreen.class)
+            || ClientPlatform.isScreen(client, com.runterya.worldmap.gui.WaypointContextMenuScreen.class)
+            || ClientPlatform.isScreen(client, com.runterya.worldmap.gui.NetherLayerSelectionScreen.class)
+            || ClientPlatform.isScreen(client, com.runterya.worldmap.gui.MapLayersScreen.class)
+            || ClientPlatform.isScreen(client, com.runterya.worldmap.gui.PlayerContextMenuScreen.class)) {
+            ClientPlatform.setScreen(client, null);
+        }
     }
 
     private static Waypoint findLookedAtWaypoint(net.minecraft.client.Minecraft client) {

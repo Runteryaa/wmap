@@ -357,6 +357,12 @@ public class ClientMapManager {
 
         public void close() {
             if (this.texture != null) {
+                // Freeing the texture only drops the GPU copy; the texture manager keeps the
+                // registration. Turning the mod off would leave that entry pointing at a closed
+                // texture, so the registration is released first.
+                if (this.textureLocation != null) {
+                    Minecraft.getInstance().getTextureManager().release(this.textureLocation);
+                }
                 this.texture.close();
             } else {
                 this.image.close();

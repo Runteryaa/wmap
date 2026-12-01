@@ -18,26 +18,99 @@ public final class ClientPlatform {
 
     private ClientPlatform() {}
 
+    private static final String CATEGORY_CLASS = "net.minecraft.client.KeyMapping$Category";
+
     public static KeyMapping createKeyMapping(String translationKey, boolean mapKey, KeyMapping.Category category) {
         try {
+            // The key code must be read at runtime: the constants changed meaning between versions
+            // (26.1 uses GLFW keysyms, 26.3 uses keyboard scancodes), so an inlined value would be wrong.
             int keyCode = getInputConstant(mapKey ? "KEY_M" : "KEY_B");
-            for (Constructor<?> constructor : KeyMapping.class.getConstructors()) {
+            Constructor<?>[] constructors = KeyMapping.class.getConstructors();
+
+            // Every supported version has (String, int, Category), which already means "keyboard key".
+            // Parameter types are matched by name: a mod that is added live (Hotwire) can see classes
+            // that are equal in name but not identical, and an identity check then falls through to the
+            // old constructor shape and fails on the renamed enum constant.
+            for (Constructor<?> constructor : constructors) {
                 Class<?>[] parameters = constructor.getParameterTypes();
-                if (parameters.length == 3 && parameters[0] == String.class && parameters[1] == int.class
-                    && parameters[2] == KeyMapping.Category.class) {
-                    return KeyMappingHelper.registerKeyMapping((KeyMapping) constructor.newInstance(translationKey, keyCode, category));
+                if (parameters.length == 3 && hasName(parameters[0], "java.lang.String")
+                    && hasName(parameters[1], "int") && hasName(parameters[2], CATEGORY_CLASS)) {
+                    return KeyMappingHelper.registerKeyMapping((KeyMapping) constructor.newInstance(
+                        translationKey, keyCode, categoryFor(parameters[2], category)));
                 }
-                if (parameters.length == 4 && parameters[0] == String.class && parameters[2] == int.class
-                    && parameters[3] == KeyMapping.Category.class && parameters[1].isEnum()) {
-                    @SuppressWarnings({"rawtypes", "unchecked"})
-                    Object keyboardType = Enum.valueOf((Class<? extends Enum>) parameters[1].asSubclass(Enum.class), "KEYSYM");
-                    return KeyMappingHelper.registerKeyMapping((KeyMapping) constructor.newInstance(translationKey, keyboardType, keyCode, category));
+            }
+
+            // Older shape only: (String, InputConstants.Type, int, Category[, int]).
+            for (Constructor<?> constructor : constructors) {
+                Class<?>[] parameters = constructor.getParameterTypes();
+                if (parameters.length >= 4 && hasName(parameters[0], "java.lang.String")
+                    && parameters[1].isEnum() && hasName(parameters[2], "int")
+                    && hasName(parameters[3], CATEGORY_CLASS)) {
+                    Object keyboardType = findKeyboardType(parameters[1]);
+                    Object targetCategory = categoryFor(parameters[3], category);
+                    if (parameters.length == 5) {
+                        return KeyMappingHelper.registerKeyMapping((KeyMapping) constructor.newInstance(
+                            translationKey, keyboardType, keyCode, targetCategory, 0));
+                    }
+                    return KeyMappingHelper.registerKeyMapping((KeyMapping) constructor.newInstance(
+                        translationKey, keyboardType, keyCode, targetCategory));
                 }
             }
             throw new NoSuchMethodException("No supported KeyMapping constructor was found");
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("Could not create a key mapping for this Minecraft version", e);
         }
+    }
+
+    private static boolean hasName(Class<?> type, String name) {
+        return type.getName().equals(name);
+    }
+
+    /**
+     * Returns the category in the class space the constructor expects. Normally it already is, but a
+     * live-added mod can hold a category created from another copy of the class, so it is registered
+     * again by its id for the copy that the constructor uses.
+     */
+    private static Object categoryFor(Class<?> expected, KeyMapping.Category category) throws ReflectiveOperationException {
+        if (expected.isInstance(category)) {
+            return category;
+        }
+        Object id = category.id();
+        for (Method method : expected.getMethods()) {
+            if (method.getName().equals("register") && method.getParameterCount() == 1
+                && method.getReturnType() == expected) {
+                try {
+                    method.setAccessible(true);
+                    return method.invoke(null, id);
+                } catch (RuntimeException ignored) {
+                    // Try another overload.
+                }
+            }
+        }
+        throw new NoSuchMethodException("No way to obtain " + expected.getName() + " in this class space");
+    }
+
+    /**
+     * Resolves the keyboard input constant for the 4-argument constructor.
+     * 26.3 renamed {@code KEYSYM} to {@code KEYBOARD}, so the name must not be hardcoded.
+     */
+    private static Object findKeyboardType(Class<?> enumType) throws ReflectiveOperationException {
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        Class<? extends Enum> type = (Class<? extends Enum>) enumType.asSubclass(Enum.class);
+        for (String name : new String[] {"KEYSYM", "KEYBOARD"}) {
+            try {
+                return Enum.valueOf(type, name);
+            } catch (IllegalArgumentException ignored) {
+                // Try the next spelling.
+            }
+        }
+        // Last resort for a future rename: pick the first constant that is not the mouse one.
+        for (Object constant : type.getEnumConstants()) {
+            if (!"MOUSE".equals(((Enum<?>) constant).name())) {
+                return constant;
+            }
+        }
+        throw new NoSuchMethodException("No keyboard input type in " + enumType.getName());
     }
 
     private static int getInputConstant(String fieldName) throws ReflectiveOperationException {
