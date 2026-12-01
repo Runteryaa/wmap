@@ -99,9 +99,21 @@ public class ClientMapStorage {
         thread.setDaemon(true);
         return thread;
     });
+    /**
+     * Chunk radius around the player that is read from disk while joining. Everything outside it
+     * is only marked as "has data" and read when the map actually looks at it, so joining a world
+     * with a large archive costs a fixed amount of work instead of scanning the whole of it.
+     * A small radius is enough: the map screen reads whatever else it shows on demand.
+     */
+    private static final int NEARBY_LOAD_RADIUS_CHUNKS = 32;
     private record RegionFile(Path path, String dimension, Path dimensionDirectory,
                               int regionX, int regionZ, int dimensionPriority,
                               long regionDistanceSquared) {}
+    /** Parsed explorers.dat for one dimension, reused while the file is unchanged. */
+    private record ExplorerSnapshot(long fileSize, long modified, Map<Long, Set<UUID>> byChunk) {}
+    /** Read from both the join loader and the on-demand region loader. */
+    private static final Map<String, ExplorerSnapshot> explorerSnapshots =
+        new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * Call on server join to set the server identifier.
@@ -145,6 +157,7 @@ public class ClientMapStorage {
         flushPendingWrites();
         currentServerId = null;
         explorerCache.clear();
+        explorerSnapshots.clear();
     }
 
     public static String getCurrentServerId() {
@@ -464,6 +477,7 @@ public class ClientMapStorage {
         if (updated == baseline) return;
         explorerCompactionBaseline.put(key, updated);
         // Cached dedupe entries stay valid: compaction only removes duplicates.
+        invalidateExplorerSnapshots();
         WorldMapMod.LOGGER.debug("Compacted client explorer records for {} to {} records", dimension, updated);
     }
 
@@ -586,21 +600,13 @@ public class ClientMapStorage {
     private static Map<Long, Set<UUID>> readRegionExplorers(String dimension, int regionX, int regionZ) {
         Map<Long, Set<UUID>> byChunk = new HashMap<>();
         Path directory = dimensionDirectory(dimension);
-        Path file = directory == null ? null : directory.resolve("explorers.dat");
-        if (file == null || !Files.exists(file)) return byChunk;
-        try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {
-            long remaining = Files.size(file);
-            while (remaining >= 24) {
-                long chunkKey = input.readLong();
-                UUID explorer = new UUID(input.readLong(), input.readLong());
-                remaining -= 24;
-                int chunkX = (int) (chunkKey >> 32);
-                int chunkZ = (int) chunkKey;
-                if ((chunkX >> 5) != regionX || (chunkZ >> 5) != regionZ) continue;
-                byChunk.computeIfAbsent(chunkKey, ignored -> new HashSet<>()).add(explorer);
-            }
-        } catch (IOException exception) {
-            WorldMapMod.LOGGER.warn("Could not read explorer records on demand", exception);
+        if (directory == null) return byChunk;
+        for (Map.Entry<Long, Set<UUID>> entry : explorersFor(directory, dimension).entrySet()) {
+            long chunkKey = entry.getKey();
+            int chunkX = (int) (chunkKey >> 32);
+            int chunkZ = (int) chunkKey;
+            if ((chunkX >> 5) != regionX || (chunkZ >> 5) != regionZ) continue;
+            byChunk.put(chunkKey, new HashSet<>(entry.getValue()));
         }
         return byChunk;
     }
@@ -683,12 +689,15 @@ public class ClientMapStorage {
             files.sort(Comparator.comparingInt(RegionFile::dimensionPriority)
                 .thenComparingLong(RegionFile::regionDistanceSquared));
 
-            Map<Path, Map<Long, Set<UUID>>> explorersByDimension = new HashMap<>();
+            long nearbyRadiusSquared = (long) NEARBY_LOAD_RADIUS_CHUNKS * NEARBY_LOAD_RADIUS_CHUNKS;
             for (RegionFile file : files) {
                 if (generation != loadGeneration.get()) return;
+                // The map needs to know that this region exists right away, but its pixels are
+                // only read when they are on screen or close to the player.
+                ClientMapManager.markRegionWithData(file.dimension(), file.regionX(), file.regionZ());
+                if (file.dimensionPriority() != 0 || file.regionDistanceSquared() > nearbyRadiusSquared) continue;
                 Map<Long, Set<UUID>> explorers = file.dimensionDirectory() == null ? Map.of()
-                    : explorersByDimension.computeIfAbsent(file.dimensionDirectory(),
-                        directory -> loadExplorers(directory, file.dimension()));
+                    : explorersFor(file.dimensionDirectory(), file.dimension());
                 loadRegionFile(file, explorers, singleplayer, singleplayerOwner, centerChunkX, centerChunkZ, generation);
             }
         } catch (IOException exception) {
@@ -776,15 +785,43 @@ public class ClientMapStorage {
         }
     }
 
-    private static Map<Long, Set<UUID>> loadExplorers(Path directory, String dimension) {
+    /**
+     * Parsed explorer records for a dimension, cached until {@code explorers.dat} changes.
+     * Regions are read on demand while the map is panned, so without this cache every region
+     * would re-read the whole file.
+     */
+    private static Map<Long, Set<UUID>> explorersFor(Path directory, String dimension) {
+        Path file = directory.resolve("explorers.dat");
+        String key = directory + "|" + dimension;
+        if (!Files.exists(file)) {
+            explorerSnapshots.remove(key);
+            return Map.of();
+        }
+        long fileSize;
+        long modified;
+        try {
+            fileSize = Files.size(file);
+            modified = Files.getLastModifiedTime(file).toMillis();
+        } catch (IOException exception) {
+            WorldMapMod.LOGGER.warn("Could not inspect explorer records for {}", dimension, exception);
+            return Map.of();
+        }
+        ExplorerSnapshot cached = explorerSnapshots.get(key);
+        if (cached != null && cached.fileSize() == fileSize && cached.modified() == modified) {
+            return cached.byChunk();
+        }
+        Map<Long, Set<UUID>> byChunk = readExplorersFile(file, dimension);
+        explorerSnapshots.put(key, new ExplorerSnapshot(fileSize, modified, byChunk));
+        return byChunk;
+    }
+
+    private static Map<Long, Set<UUID>> readExplorersFile(Path file, String dimension) {
         Map<Long, Set<UUID>> byChunk = new java.util.LinkedHashMap<>(256, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Long, Set<UUID>> eldest) {
                 return size() > MAX_CACHED_EXPLORER_CHUNKS;
             }
         };
-        Path file = directory.resolve("explorers.dat");
-        if (!Files.exists(file)) return byChunk;
         try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {
             while (input.available() >= 24) {
                 long chunkKey = input.readLong();
@@ -795,5 +832,23 @@ public class ClientMapStorage {
             WorldMapMod.LOGGER.warn("Could not load map explorers for dimension {}", dimension, exception);
         }
         return byChunk;
+    }
+
+    /** Fresh copy of the explorer records for the write path, which mutates it while appending. */
+    private static Map<Long, Set<UUID>> loadExplorers(Path directory, String dimension) {
+        Map<Long, Set<UUID>> byChunk = new java.util.LinkedHashMap<>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, Set<UUID>> eldest) {
+                return size() > MAX_CACHED_EXPLORER_CHUNKS;
+            }
+        };
+        explorersFor(directory, dimension).forEach((
+            chunkKey, explorers) -> byChunk.put(chunkKey, new HashSet<>(explorers)));
+        return byChunk;
+    }
+
+    /** Drops parsed explorer caches so a compaction is picked up by the next read. */
+    private static void invalidateExplorerSnapshots() {
+        explorerSnapshots.clear();
     }
 }

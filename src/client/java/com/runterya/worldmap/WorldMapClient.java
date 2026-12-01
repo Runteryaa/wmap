@@ -79,7 +79,7 @@ public class WorldMapClient implements ClientModInitializer {
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             ClientMapStorage.processLoadedChunks();
-            ClientMapManager.processPendingChunks(2);
+            ClientMapManager.processPendingChunks(64);
 
             if (mapKeyBinding != null) {
                 while (mapKeyBinding.consumeClick()) {

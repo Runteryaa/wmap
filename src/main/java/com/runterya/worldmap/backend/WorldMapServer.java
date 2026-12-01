@@ -88,10 +88,18 @@ public class WorldMapServer {
     private static final int MAX_CHUNK_REPORTS_PER_SECOND = 200;
     /** Live chunk updates only go to players within this many chunks (2048 blocks). */
     private static final int MAX_LIVE_UPDATE_CHUNK_DISTANCE = 128;
+    /**
+     * Chunks around the player that the server sends immediately on join. Everything farther away
+     * is fetched only when the client's map scrolls there, which keeps joining a world with a
+     * huge archive cheap. The client's own disk archive covers its past visits instantly.
+     */
+    private static final int MAX_JOIN_SYNC_CHUNK_DISTANCE = 512;
+    private static final int MAX_REGION_REQUESTS_PER_SECOND = 8;
     private static final long WAYPOINT_WINDOW_MILLIS = 60_000L;
     private static final long CHUNK_REPORT_WINDOW_MILLIS = 1_000L;
     private static final Map<UUID, RateWindow> waypointEditRates = new ConcurrentHashMap<>();
     private static final Map<UUID, RateWindow> chunkReportRates = new ConcurrentHashMap<>();
+    private static final Map<UUID, RateWindow> regionRequestRates = new ConcurrentHashMap<>();
 
     /** Simple fixed-window counter; only touched from the server thread. */
     private static final class RateWindow {
@@ -369,6 +377,51 @@ public class WorldMapServer {
             });
         });
 
+        ServerPlayNetworking.registerGlobalReceiver(com.runterya.worldmap.network.RegionRequestPayload.ID,
+            (payload, context) -> {
+                ServerPlayer player = context.player();
+                MinecraftServer server = context.server();
+                server.execute(() -> {
+                    if (!MODDED_PLAYERS.contains(player.getUUID())) return;
+                    if (storage == null) return;
+                    if (payload.regions().isEmpty()
+                        || payload.regions().size() > com.runterya.worldmap.network.RegionRequestPayload.MAX_REGIONS) {
+                        return;
+                    }
+                    if (!isValidDimensionId(payload.dimension())) return;
+                    if (!allow(regionRequestRates, player.getUUID(), MAX_REGION_REQUESTS_PER_SECOND,
+                            CHUNK_REPORT_WINDOW_MILLIS)) {
+                        return;
+                    }
+                    for (var region : payload.regions()) {
+                        if (Math.abs((long) region.regionX()) > (MAX_BLOCK_COORDINATE >> 9)
+                            || Math.abs((long) region.regionZ()) > (MAX_BLOCK_COORDINATE >> 9)) {
+                            return;
+                        }
+                    }
+                    MapSyncTransfer transfer = mapTransfers.computeIfAbsent(player.getUUID(),
+                        ignored -> new MapSyncTransfer());
+                    MapStorage activeStorage = storage;
+                    List<com.runterya.worldmap.network.RegionRequestPayload.Region> requested =
+                        List.copyOf(payload.regions());
+                    String dimension = payload.dimension();
+                    ioExecutor.submit(() -> {
+                        List<SyncChunk> chunks = new ArrayList<>();
+                        for (var region : requested) {
+                            for (MapStorage.ChunkPosition position :
+                                    activeStorage.getRegionChunkPositions(dimension, region.regionX(), region.regionZ())) {
+                                chunks.add(new SyncChunk(dimension, position.chunkX(), position.chunkZ()));
+                            }
+                        }
+                        server.execute(() -> {
+                            if (storage == activeStorage && MODDED_PLAYERS.contains(player.getUUID())) {
+                                transfer.addLast(chunks);
+                            }
+                        });
+                    });
+                });
+            });
+
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             MODDED_PLAYERS.remove(handler.getPlayer().getUUID());
             mapTransfers.remove(handler.getPlayer().getUUID());
@@ -376,6 +429,7 @@ public class WorldMapServer {
             lastPlayerDimension.remove(handler.getPlayer().getUUID());
             waypointEditRates.remove(handler.getPlayer().getUUID());
             chunkReportRates.remove(handler.getPlayer().getUUID());
+            regionRequestRates.remove(handler.getPlayer().getUUID());
         });
 
         ServerLifecycleEvents.SERVER_STARTING.register(WorldMapServer::startSession);
@@ -537,8 +591,14 @@ public class WorldMapServer {
                 player.level().getMinY(), player.level().getMaxY())
             : Integer.MIN_VALUE;
         ioExecutor.submit(() -> {
+            long maxDistanceSquared = (long) MAX_JOIN_SYNC_CHUNK_DISTANCE * MAX_JOIN_SYNC_CHUNK_DISTANCE;
             List<SyncChunk> discovered = activeStorage.getDiscoveredChunkPositions().stream()
                 .map(chunk -> new SyncChunk(chunk.dimension(), chunk.chunkX(), chunk.chunkZ()))
+                // Only the area around the player is pushed on join. The rest is asked for as the
+                // map scrolls, so joining a server with a huge archive is no longer a full
+                // transfer of that archive.
+                .filter(chunk -> squaredDistance(chunk.chunkX(), chunk.chunkZ(),
+                    playerChunkX, playerChunkZ) <= maxDistanceSquared)
                 .sorted(Comparator.comparingInt((SyncChunk chunk) -> mapDimensionPriority(
                         chunk.dimension(), dimension, playerLayerY))
                     .thenComparingLong(chunk -> squaredDistance(chunk.chunkX(), chunk.chunkZ(), playerChunkX, playerChunkZ)))

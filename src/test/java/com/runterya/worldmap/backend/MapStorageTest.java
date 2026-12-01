@@ -180,4 +180,32 @@ class MapStorageTest {
 
         assertEquals(Set.of(alex), storage.getExplorers("minecraft:overworld", 0, 0));
     }
+
+    @Test
+    void regionScanListsOnlyChunksWithColors(@TempDir Path directory) {
+        MapStorage storage = new MapStorage(directory);
+        // Two chunks in region 0,0 and one in region -1,1.
+        storage.updateChunk("minecraft:overworld", 0, 0, colors(1));
+        storage.updateChunk("minecraft:overworld", 31, 12, colors(2));
+        storage.updateChunk("minecraft:overworld", -32, 32, colors(3));
+        storage.flushPending();
+
+        var first = storage.getRegionChunkPositions("minecraft:overworld", 0, 0);
+        assertEquals(2, first.size());
+        assertTrue(first.stream().anyMatch(position -> position.chunkX() == 0 && position.chunkZ() == 0));
+        assertTrue(first.stream().anyMatch(position -> position.chunkX() == 31 && position.chunkZ() == 12));
+
+        var second = storage.getRegionChunkPositions("minecraft:overworld", -1, 1);
+        assertEquals(1, second.size());
+        assertEquals(-32, second.get(0).chunkX());
+        assertEquals(32, second.get(0).chunkZ());
+
+        assertTrue(storage.getRegionChunkPositions("minecraft:overworld", 5, 5).isEmpty());
+    }
+
+    @Test
+    void regionScanOnANewStorageFindsNothing(@TempDir Path directory) {
+        MapStorage storage = new MapStorage(directory);
+        assertTrue(storage.getRegionChunkPositions("minecraft:overworld", 0, 0).isEmpty());
+    }
 }

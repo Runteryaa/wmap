@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Collections;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
@@ -33,7 +34,8 @@ public class ClientMapManager {
     private static long regionUseClock = 0L;
     /** Viewport that region textures were last built for, and whether new data invalidated it. */
     private static String lastViewportKey;
-    private static boolean regionsDirty = true;
+    /** Written by the loader thread when it only marks regions, so it must be visible. */
+    private static volatile boolean regionsDirty = true;
     private static List<PlayerPos> otherPlayers = Collections.emptyList();
     private static final Queue<LevelChunk> pendingChunks = new ConcurrentLinkedQueue<>();
     private static final Set<LevelChunk> pendingChunkSet = ConcurrentHashMap.newKeySet();
@@ -41,6 +43,21 @@ public class ClientMapManager {
     private static final Map<Long, LevelChunk> loadedChunks = new ConcurrentHashMap<>();
     /** Chunks resolved from this client's actual loaded world and tint resources. */
     private static final Set<DimensionChunkKey> locallyResolvedChunks = ConcurrentHashMap.newKeySet();
+    /**
+     * Chunks that already have colors extracted this session, keyed by position only.
+     * A chunk that is still waiting in the extraction queue has no colors yet, so there is
+     * nothing for its neighbours to correct: skipping it avoids extracting every chunk up to
+     * nine times while a world streams in.
+     */
+    private static final Set<Long> extractedChunkKeys = ConcurrentHashMap.newKeySet();
+    /**
+     * Regions already asked from the server. The server answers with the chunks it has, so asking
+     * again for the same region is pointless; a region that has no shared data just stays empty.
+     */
+    private static final Set<DimensionRegionKey> serverRequestedRegions = ConcurrentHashMap.newKeySet();
+    private static long lastServerRegionRequestMillis;
+    private static final int MAX_REGIONS_PER_REQUEST = 24;
+    private static final long SERVER_REGION_REQUEST_INTERVAL_MILLIS = 250L;
     /**
      * Map colors per chunk. This is a bounded cache over the data on disk: an evicted chunk is
      * requested from {@link ClientMapStorage} again when a region that contains it is rebuilt.
@@ -84,6 +101,9 @@ public class ClientMapManager {
         pendingChunks.clear();
         pendingChunkSet.clear();
         locallyResolvedChunks.clear();
+        extractedChunkKeys.clear();
+        serverRequestedRegions.clear();
+        lastServerRegionRequestMillis = 0L;
         chunkData.clear();
         lastReportedColors.clear();
         lastNetherLayerY = Integer.MIN_VALUE;
@@ -115,6 +135,10 @@ public class ClientMapManager {
      * Biome tint sources sample neighboring positions. When a new chunk arrives,
      * re-extract loaded neighbors too so their edge colors no longer use the
      * temporary fallback tint from before this chunk was available.
+     *
+     * <p>Only neighbors whose colors were already extracted are queued. During a join every
+     * loaded chunk is extracted once; without this check each chunk would be queued again by
+     * its eight neighbors, multiplying the work by up to nine.
      */
     public static void onChunkLoad(LevelChunk chunk) {
         queueChunk(chunk);
@@ -123,7 +147,9 @@ public class ClientMapManager {
         for (int dz = -1; dz <= 1; dz++) {
             for (int dx = -1; dx <= 1; dx++) {
                 if (dx == 0 && dz == 0) continue;
-                LevelChunk neighbor = loadedChunks.get(chunkKey(chunkX + dx, chunkZ + dz));
+                long neighborKey = chunkKey(chunkX + dx, chunkZ + dz);
+                if (!extractedChunkKeys.contains(neighborKey)) continue;
+                LevelChunk neighbor = loadedChunks.get(neighborKey);
                 if (neighbor != null && neighbor.getLevel() == chunk.getLevel()) {
                     queueChunk(neighbor);
                 }
@@ -157,6 +183,9 @@ public class ClientMapManager {
         return (((long) chunkX) << 32) | (chunkZ & 0xffffffffL);
     }
 
+    /** Time the client may spend extracting map colors per tick before yielding to rendering. */
+    private static final long PENDING_EXTRACT_BUDGET_NANOS = TimeUnit.MILLISECONDS.toNanos(3);
+
     /** Process a small number per tick to avoid freezing while chunks stream in. */
     public static void processPendingChunks(int limit) {
         Minecraft minecraft = Minecraft.getInstance();
@@ -171,6 +200,7 @@ public class ClientMapManager {
             // Re-map currently loaded chunks into the newly selected persistent Y layer.
             queueLoadedChunks();
         }
+        long deadline = System.nanoTime() + PENDING_EXTRACT_BUDGET_NANOS;
         for (int processed = 0; processed < limit; processed++) {
             LevelChunk chunk = pendingChunks.poll();
             if (chunk == null) return;
@@ -201,6 +231,7 @@ public class ClientMapManager {
                     saveChunkView(chunk, NetherMapView.CAVE_LAYER, dimension, layerY);
                 }
             }
+            if (System.nanoTime() >= deadline) return;
         }
     }
 
@@ -210,6 +241,10 @@ public class ClientMapManager {
         String mapDimension = view == NetherMapView.CAVE_LAYER
             ? view.storageDimension(dimension, layerY)
             : view.storageDimension(dimension);
+        extractedChunkKeys.add(chunkKey(chunkX, chunkZ));
+        Set<UUID> knownExplorers = getExplorers(mapDimension, chunkX, chunkZ);
+        boolean playerKnown = Minecraft.getInstance().player != null
+            && knownExplorers.contains(Minecraft.getInstance().player.getUUID());
         int[] colors = ClientMapColorExtractor.extract(chunk, view, layerY);
         UpdateResult result = receiveLocalUpdate(mapDimension, chunkX, chunkZ, colors);
         ClientMapStorage.saveChunk(mapDimension, chunkX, chunkZ, colors,
@@ -218,7 +253,12 @@ public class ClientMapManager {
         if (ClientPlayNetworking.canSend(MapColorReportPayload.ID)) {
             DimensionChunkKey key = new DimensionChunkKey(mapDimension, chunkKey(chunkX, chunkZ));
             int[] previousReport = lastReportedColors.put(key, colors.clone());
-            if (previousReport == null || !Arrays.equals(previousReport, colors)) {
+            // Re-extraction happens whenever a neighbour arrives. Only send the chunk again
+            // when its colors really changed, or when the server may not know this player was
+            // here yet. Re-uploading every loaded chunk on join used to make joining a server
+            // expensive for both sides.
+            boolean needsReport = result.colorsChanged() || !playerKnown;
+            if (needsReport && (previousReport == null || !Arrays.equals(previousReport, colors))) {
                 ClientPlayNetworking.send(new MapColorReportPayload(mapDimension, chunkX, chunkZ, colors));
             }
         }
@@ -249,8 +289,16 @@ public class ClientMapManager {
         ChunkPos regionPos = new ChunkPos(regionX, regionZ);
         regionsWithData.add(new DimensionRegionKey(dimension, regionKey(regionX, regionZ)));
 
-        Map<ChunkPos, RegionTexture> regions = regionsByDimension.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
-        RegionTexture region = regions.computeIfAbsent(regionPos, key -> new RegionTexture(key, dimension));
+        // Bulk restores and server syncs touch thousands of chunks while the map is closed.
+        // Allocating a 512x512 texture for every region they mention would cost a lot of memory
+        // and GC time for no visible benefit. The viewport builder creates the tiles that are
+        // actually looked at from chunkData, so only paint into a texture that already exists.
+        Map<ChunkPos, RegionTexture> regions = regionsByDimension.get(dimension);
+        RegionTexture region = regions == null ? null : regions.get(regionPos);
+        if (region == null) {
+            regionsDirty = true;
+            return;
+        }
         region.updateChunk(chunkX & 31, chunkZ & 31, colors);
         region.lastUsed = ++regionUseClock;
         regionsDirty = true;
@@ -282,14 +330,49 @@ public class ClientMapManager {
         regionsDirty = false;
 
         Map<ChunkPos, RegionTexture> regions = regionsByDimension.get(dimension);
+        List<com.runterya.worldmap.network.RegionRequestPayload.Region> missing = null;
+        if (serverRequestedRegions.size() > 65536) {
+            // A long session panning across a very large server map would keep every region key.
+            // Dropping the history only costs a possible duplicate request later on.
+            serverRequestedRegions.clear();
+        }
         for (int regionX = minRegionX; regionX <= maxRegionX; regionX++) {
             for (int regionZ = minRegionZ; regionZ <= maxRegionZ; regionZ++) {
                 ChunkPos regionPos = new ChunkPos(regionX, regionZ);
                 if (regions != null && regions.containsKey(regionPos)) continue;
-                if (!regionsWithData.contains(new DimensionRegionKey(dimension, regionKey(regionX, regionZ)))) continue;
+                DimensionRegionKey key = new DimensionRegionKey(dimension, regionKey(regionX, regionZ));
+                if (!regionsWithData.contains(key)) {
+                    // The client has no archive of this area. If the server shares its map, ask
+                    // for exactly these regions instead of forcing a full archive transfer.
+                    if (missing == null) missing = new java.util.ArrayList<>();
+                    if (missing.size() < MAX_REGIONS_PER_REQUEST && serverRequestedRegions.add(key)) {
+                        missing.add(new com.runterya.worldmap.network.RegionRequestPayload.Region(regionX, regionZ));
+                    }
+                    continue;
+                }
                 createRegionFromData(dimension, regionX, regionZ);
             }
         }
+        if (missing != null && !missing.isEmpty()) requestRegionsFromServer(dimension, missing);
+    }
+
+    /** Sends one throttled region request so panning the map fills in from the server. */
+    private static void requestRegionsFromServer(String dimension,
+            List<com.runterya.worldmap.network.RegionRequestPayload.Region> regions) {
+        long now = System.currentTimeMillis();
+        if (now - lastServerRegionRequestMillis < SERVER_REGION_REQUEST_INTERVAL_MILLIS) {
+            // Dropped: the regions stay unmarked so the next frame asks again.
+            regions.forEach(region -> serverRequestedRegions.remove(
+                new DimensionRegionKey(dimension, regionKey(region.regionX(), region.regionZ()))));
+            return;
+        }
+        if (!ClientPlayNetworking.canSend(com.runterya.worldmap.network.RegionRequestPayload.ID)) {
+            regions.forEach(region -> serverRequestedRegions.remove(
+                new DimensionRegionKey(dimension, regionKey(region.regionX(), region.regionZ()))));
+            return;
+        }
+        lastServerRegionRequestMillis = now;
+        ClientPlayNetworking.send(new com.runterya.worldmap.network.RegionRequestPayload(dimension, regions));
     }
 
     /** Rebuilds one region from the chunk cache, requesting missing chunks from disk. */
@@ -359,6 +442,17 @@ public class ClientMapManager {
             if (key.dimension().equals(dimension)) return true;
         }
         return false;
+    }
+
+    /**
+     * Records that a region has saved data without reading or drawing it. The join restore uses
+     * this to make the whole archive visible to the map right away while only the regions close
+     * to the player are actually loaded; the rest are read on demand when the map opens.
+     */
+    public static void markRegionWithData(String dimension, int regionX, int regionZ) {
+        if (regionsWithData.add(new DimensionRegionKey(dimension, regionKey(regionX, regionZ)))) {
+            regionsDirty = true;
+        }
     }
 
     /** Apply a locally extracted chunk and protect it from stale network copies. */
@@ -452,6 +546,8 @@ public class ClientMapManager {
 
     public static Set<String> getKnownDimensions() {
         Set<String> dimensions = new java.util.LinkedHashSet<>(regionsByDimension.keySet());
+        // Marked regions count too: a restored archive no longer has a texture for every tile.
+        for (DimensionRegionKey key : regionsWithData) dimensions.add(key.dimension());
         for (PlayerPos player : otherPlayers) dimensions.add(player.dimension());
         return Set.copyOf(dimensions);
     }

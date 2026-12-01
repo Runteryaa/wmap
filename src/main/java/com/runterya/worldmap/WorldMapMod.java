@@ -53,6 +53,10 @@ public class WorldMapMod implements ModInitializer {
             PayloadTypeRegistry.clientboundPlay().register(
                 com.runterya.worldmap.network.SyncGlobalWaypointOwnersPayload.ID,
                 com.runterya.worldmap.network.SyncGlobalWaypointOwnersPayload.CODEC));
+        register("serverbound", com.runterya.worldmap.network.RegionRequestPayload.ID, () ->
+            PayloadTypeRegistry.serverboundPlay().register(
+                com.runterya.worldmap.network.RegionRequestPayload.ID,
+                com.runterya.worldmap.network.RegionRequestPayload.CODEC));
     }
 
     private static void register(String direction,

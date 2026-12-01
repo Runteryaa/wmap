@@ -4,6 +4,38 @@ All notable changes to WorldMap. Versions follow `mod_version` in
 `gradle.properties`; each release is published as one jar per supported
 Minecraft version.
 
+## 1.4.18-beta
+
+### Performance
+- Joining a world is much faster, both on servers and in single player. The
+  client used to read and decode every saved region of the archive, and every
+  payload created a full 512x512 region texture, even for areas nowhere near the
+  player or the screen. On join it now only marks the archive as available,
+  reads the regions around the player (a 32 chunk radius) and lets the map
+  screen read the rest on demand.
+- Chunk colors are extracted on a per-tick time budget (3 ms) instead of a fixed
+  two chunks per tick. A full view distance used to take minutes to map; it now
+  follows the world as it loads without starving the render thread.
+- Neighbour re-extraction no longer multiplies the join work. A chunk is only
+  re-extracted for a newly arrived neighbour once its own colors exist, which
+  used to queue every chunk up to nine times while a world streamed in.
+- The client no longer re-uploads every loaded chunk to the server on join. A
+  chunk is reported when its colors changed or when the server does not know
+  this player was there yet.
+- Region textures are only painted when they exist. Bulk restores and server
+  syncs used to allocate a 512x512 texture and a GPU copy per touched region.
+- The server only pushes explored chunks within 512 chunks of the player on
+  join instead of its whole archive.
+
+### Added
+- The map screen now requests regions it is missing from the server
+  (`worldmap:region_request`), so panning across a server map fills in as it
+  scrolls while the join stays cheap. Requests are rate limited per player and
+  bounded in size.
+- Parsed `explorers.dat` files are cached per dimension until the file changes,
+  so reading a region on demand no longer re-reads the whole file.
+- `MapStorage.getRegionChunkPositions` and its tests.
+
 ## 1.4.17-beta
 
 ### Performance

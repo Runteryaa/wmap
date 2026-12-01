@@ -318,6 +318,47 @@ public class MapStorage {
     }
 
     /**
+     * Lists the chunks of one region that hold map colors by scanning the region file once.
+     * Used when a client asks for the area it is looking at, so only real data is queued
+     * instead of every possible slot.
+     */
+    public synchronized List<ChunkPosition> getRegionChunkPositions(String dimension, int regionX, int regionZ) {
+        List<ChunkPosition> positions = new ArrayList<>();
+        Path file = getRegionFile(dimension, regionX, regionZ);
+        if (!Files.exists(file) && "minecraft:overworld".equals(dimension)) {
+            Path legacyFile = storageDir.resolve("r." + regionX + "." + regionZ + ".map");
+            if (Files.exists(legacyFile)) file = legacyFile;
+        }
+        if (!Files.exists(file)) return positions;
+        try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
+            long fileLength = raf.length();
+            byte[] bytes = new byte[1024];
+            for (int slot = 0; slot < 1024; slot++) {
+                long offset = (long) slot * 1024;
+                if (fileLength < offset + 1024) break;
+                raf.seek(offset);
+                raf.readFully(bytes);
+                if (!hasMapColor(bytes)) continue;
+                int chunkX = (regionX << 5) | (slot & 31);
+                int chunkZ = (regionZ << 5) | (slot >> 5);
+                positions.add(new ChunkPosition(dimension, chunkX, chunkZ));
+            }
+        } catch (IOException exception) {
+            LOGGER.warn("Could not scan map region {} for chunk positions", file, exception);
+        }
+        return positions;
+    }
+
+    /** True when any stored color of the chunk differs from the empty pixel. */
+    private static boolean hasMapColor(byte[] slot) {
+        ByteBuffer buffer = ByteBuffer.wrap(slot);
+        for (int offset = 0; offset < slot.length; offset += Long.BYTES) {
+            if (buffer.getLong(offset) != 0L) return true;
+        }
+        return false;
+    }
+
+    /**
      * Drops a trailing partial record so a half-written {@code explorers.dat} cannot be read as
      * garbage. Records are fixed size, so anything past the last whole record is discarded.
      */
