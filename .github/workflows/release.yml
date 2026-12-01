@@ -19,7 +19,7 @@ jobs:
         include:
           - minecraft_version: 26.1.2
             fabric_api_version: 0.151.0+26.1.2
-            loom_version: 1.16-SNAPSHOT
+            loom_version: 1.16.3
             modmenu_version: 18.0.1
           - minecraft_version: 26.2
             fabric_api_version: 0.161.0+26.2
@@ -40,15 +40,36 @@ jobs:
         with:
           java-version: '25'
           distribution: 'microsoft'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
       - name: Make gradle wrapper executable
         run: chmod +x ./gradlew
       - name: Build for Minecraft ${{ matrix.minecraft_version }}
-        run: >-
-          ./gradlew build
-          -Pminecraft_version=${{ matrix.minecraft_version }}
-          -Pfabric_api_version=${{ matrix.fabric_api_version }}
-          -Ploom_version=${{ matrix.loom_version }}
-          -Pmodmenu_version=${{ matrix.modmenu_version }}
+        env:
+          MC_VERSION: ${{ matrix.minecraft_version }}
+          FABRIC_API: ${{ matrix.fabric_api_version }}
+          LOOM: ${{ matrix.loom_version }}
+          MODMENU: ${{ matrix.modmenu_version }}
+        run: |
+          # Maven Central answers 429 (Too Many Requests) when several matrix jobs
+          # resolve the same buildscript dependencies at once. Retry a few times;
+          # the Gradle cache populated by the first attempt makes the retry cheap.
+          for attempt in 1 2 3; do
+            echo "::group::Build attempt $attempt"
+            if ./gradlew build \
+              -Pminecraft_version="$MC_VERSION" \
+              -Pfabric_api_version="$FABRIC_API" \
+              -Ploom_version="$LOOM" \
+              -Pmodmenu_version="$MODMENU"; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            echo "::warning::Build attempt $attempt failed; retrying in 30 seconds"
+            sleep 30
+          done
+          echo "::error::Build failed after 3 attempts"
+          exit 1
       - name: Prepare version-specific jar
         run: |
           mkdir -p build/release

@@ -12,10 +12,6 @@ import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.io.File;
-import java.io.FileReader;
-import java.io.FileWriter;
-import java.io.Reader;
-import java.io.Writer;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
@@ -23,7 +19,10 @@ import java.lang.reflect.Type;
 import com.runterya.worldmap.WorldMapMod;
 import com.runterya.worldmap.network.AddGlobalWaypointPayload;
 import com.runterya.worldmap.network.SyncGlobalWaypointsPayload;
+import com.runterya.worldmap.util.SafeFiles;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
@@ -489,9 +488,10 @@ public class WorldMapServer {
 
     private static void loadGlobalWaypoints() {
         if (globalWaypointsFile != null && globalWaypointsFile.exists()) {
-            try (Reader reader = new FileReader(globalWaypointsFile)) {
+            try {
                 Type listType = new TypeToken<ArrayList<SyncGlobalWaypointsPayload.GlobalWaypoint>>(){}.getType();
-                List<SyncGlobalWaypointsPayload.GlobalWaypoint> loaded = GSON.fromJson(reader, listType);
+                List<SyncGlobalWaypointsPayload.GlobalWaypoint> loaded = GSON.fromJson(
+                    Files.readString(globalWaypointsFile.toPath(), StandardCharsets.UTF_8), listType);
                 if (loaded != null) {
                     globalWaypoints.clear();
                     boolean migrated = false;
@@ -510,18 +510,17 @@ public class WorldMapServer {
                     if (migrated) saveGlobalWaypoints();
                 }
             } catch (Exception e) {
-                e.printStackTrace();
+                WorldMapMod.LOGGER.warn("Could not read server global waypoints from {}", globalWaypointsFile, e);
             }
         }
     }
 
     private static void saveGlobalWaypoints() {
-        if (globalWaypointsFile != null) {
-            try (Writer writer = new FileWriter(globalWaypointsFile)) {
-                GSON.toJson(globalWaypoints, writer);
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
+        if (globalWaypointsFile == null) return;
+        try {
+            SafeFiles.writeStringAtomically(globalWaypointsFile.toPath(), GSON.toJson(globalWaypoints));
+        } catch (Exception e) {
+            WorldMapMod.LOGGER.warn("Could not save server global waypoints to {}", globalWaypointsFile, e);
         }
     }
 

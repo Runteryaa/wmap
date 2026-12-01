@@ -6,14 +6,20 @@ import com.google.gson.reflect.TypeToken;
 import net.fabricmc.loader.api.FabricLoader;
 import com.runterya.worldmap.client.ClientMapStorage;
 import com.runterya.worldmap.network.AddGlobalWaypointPayload;
+import com.runterya.worldmap.util.SafeFiles;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
 public class WaypointManager {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Logger LOGGER = LoggerFactory.getLogger("worldmap");
     private static final File WAYPOINTS_FILE = new File(FabricLoader.getInstance().getConfigDir().toFile(), "worldmap_waypoints.json");
     private static List<Waypoint> waypoints = new ArrayList<>();
     private static List<Waypoint> globalWaypoints = new ArrayList<>();
@@ -21,23 +27,24 @@ public class WaypointManager {
 
     public static void load() {
         if (WAYPOINTS_FILE.exists()) {
-            try (Reader reader = new FileReader(WAYPOINTS_FILE)) {
+            try {
                 Type listType = new TypeToken<ArrayList<Waypoint>>(){}.getType();
-                List<Waypoint> loaded = GSON.fromJson(reader, listType);
+                List<Waypoint> loaded = GSON.fromJson(
+                    Files.readString(WAYPOINTS_FILE.toPath(), StandardCharsets.UTF_8), listType);
                 if (loaded != null) {
                     waypoints = loaded;
                 }
             } catch (Exception e) {
-                e.printStackTrace();
+                LOGGER.warn("Could not read world map waypoints from {}", WAYPOINTS_FILE, e);
             }
         }
     }
 
     public static void save() {
-        try (Writer writer = new FileWriter(WAYPOINTS_FILE)) {
-            GSON.toJson(waypoints, writer);
+        try {
+            SafeFiles.writeStringAtomically(WAYPOINTS_FILE.toPath(), GSON.toJson(waypoints));
         } catch (Exception e) {
-            e.printStackTrace();
+            LOGGER.warn("Could not save world map waypoints to {}", WAYPOINTS_FILE, e);
         }
     }
 

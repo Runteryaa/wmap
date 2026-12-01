@@ -19,8 +19,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.Queue;
 import net.minecraft.world.level.ChunkPos;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class MapStorage {
+    private static final Logger LOGGER = LoggerFactory.getLogger("worldmap");
+    /** Size of one explorer record: chunk key, then the two halves of the player UUID. */
+    private static final int EXPLORER_RECORD_BYTES = Long.BYTES * 3;
     private static final int MAX_CHUNKS_PER_FLUSH = 512;
     private static final int MAX_EXPLORERS_PER_FLUSH = 4096;
     private final Path storageDir;
@@ -40,7 +45,7 @@ public class MapStorage {
         try {
             Files.createDirectories(storageDir);
         } catch (IOException e) {
-            e.printStackTrace();
+            LOGGER.error("Could not create the world map storage directory {}", storageDir, e);
         }
     }
 
@@ -129,7 +134,7 @@ public class MapStorage {
             }
             return true;
         } catch (IOException exception) {
-            exception.printStackTrace();
+            LOGGER.error("Could not write map region file {}", file, exception);
             return false;
         }
     }
@@ -148,7 +153,7 @@ public class MapStorage {
             }
             return true;
         } catch (IOException exception) {
-            exception.printStackTrace();
+            LOGGER.error("Could not write explorer records for {}", dimension, exception);
             return false;
         }
     }
@@ -181,7 +186,7 @@ public class MapStorage {
                 }
             }
         } catch (IOException exception) {
-            exception.printStackTrace();
+            LOGGER.warn("Could not list world map storage directories in {}", storageDir, exception);
         }
         return discovered;
     }
@@ -190,15 +195,36 @@ public class MapStorage {
         if (!loadedExplorerDimensions.add(dimension)) return;
         Path file = getDimensionDirectory(dimension).resolve("explorers.dat");
         if (!Files.exists(file)) return;
+        repairExplorerFile(dimension, file);
         try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {
-            while (input.available() >= 24) {
+            while (input.available() >= EXPLORER_RECORD_BYTES) {
                 long chunkKey = input.readLong();
                 UUID playerId = new UUID(input.readLong(), input.readLong());
                 explorers.computeIfAbsent(new DimensionChunkKey(dimension, chunkKey),
                     ignored -> ConcurrentHashMap.newKeySet()).add(playerId);
             }
         } catch (IOException exception) {
-            exception.printStackTrace();
+            LOGGER.warn("Could not read explorer records for {}", dimension, exception);
+        }
+    }
+
+    /**
+     * Drops a trailing partial record so a half-written {@code explorers.dat} cannot be read as
+     * garbage. Records are fixed size, so anything past the last whole record is discarded.
+     */
+    private void repairExplorerFile(String dimension, Path file) {
+        try {
+            long size = Files.size(file);
+            long remainder = size % EXPLORER_RECORD_BYTES;
+            if (remainder == 0) return;
+            long repairedSize = size - remainder;
+            try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw")) {
+                raf.setLength(repairedSize);
+            }
+            LOGGER.warn("Explorer records for {} ended with {} unusable bytes; truncated {} to {} bytes",
+                dimension, remainder, file, repairedSize);
+        } catch (IOException exception) {
+            LOGGER.warn("Could not repair explorer records for {}", dimension, exception);
         }
     }
 
@@ -248,7 +274,7 @@ public class MapStorage {
                 return colors;
             }
         } catch (IOException e) {
-            e.printStackTrace();
+            LOGGER.warn("Could not read map chunk {} {} {}", dimension, chunkX, chunkZ, e);
         }
         return null;
     }
