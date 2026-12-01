@@ -24,6 +24,14 @@ import com.runterya.worldmap.network.MapColorReportPayload;
 
 public class ClientMapManager {
     private static final Map<String, Map<ChunkPos, RegionTexture>> regionsByDimension = new ConcurrentHashMap<>();
+    /** Regions that have map data, even while their texture is evicted. */
+    private static final Set<DimensionRegionKey> regionsWithData = ConcurrentHashMap.newKeySet();
+    /**
+     * Upper bound for cached region textures. Each one holds a 512x512 image plus its GPU
+     * texture (about 2 MB), so an unbounded cache grows with every place the player visits.
+     */
+    private static final int MAX_REGION_TEXTURES = 128;
+    private static long regionUseClock = 0L;
     private static List<PlayerPos> otherPlayers = Collections.emptyList();
     private static final Queue<LevelChunk> pendingChunks = new ConcurrentLinkedQueue<>();
     private static final Set<LevelChunk> pendingChunkSet = ConcurrentHashMap.newKeySet();
@@ -32,10 +40,22 @@ public class ClientMapManager {
     /** Chunks resolved from this client's actual loaded world and tint resources. */
     private static final Set<DimensionChunkKey> locallyResolvedChunks = ConcurrentHashMap.newKeySet();
     private static final Map<DimensionChunkKey, ChunkData> chunkData = new ConcurrentHashMap<>();
-    private static final Map<DimensionChunkKey, int[]> lastReportedColors = new ConcurrentHashMap<>();
+    /**
+     * Last colors sent to the server. Only used to suppress duplicate reports, so the oldest
+     * entries can be dropped; a dropped chunk is simply reported again if it changes.
+     */
+    private static final int MAX_REPORT_HISTORY = 8192;
+    private static final Map<DimensionChunkKey, int[]> lastReportedColors =
+        new java.util.LinkedHashMap<>(1024, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<DimensionChunkKey, int[]> eldest) {
+                return size() > MAX_REPORT_HISTORY;
+            }
+        };
     private static int lastNetherLayerY = Integer.MIN_VALUE;
 
     private record DimensionChunkKey(String dimension, long chunkKey) {}
+    private record DimensionRegionKey(String dimension, long regionKey) {}
     private record ChunkData(int[] colors, Set<UUID> explorers) {}
     public record UpdateResult(boolean colorsChanged, boolean explorersChanged, boolean serverColorsApplied) {}
 
@@ -43,6 +63,8 @@ public class ClientMapManager {
     public static void clear() {
         regionsByDimension.values().forEach(regions -> regions.values().forEach(RegionTexture::close));
         regionsByDimension.clear();
+        regionsWithData.clear();
+        regionUseClock = 0L;
         otherPlayers = Collections.emptyList();
         pendingChunks.clear();
         pendingChunkSet.clear();
@@ -196,10 +218,94 @@ public class ClientMapManager {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         ChunkPos regionPos = new ChunkPos(regionX, regionZ);
+        regionsWithData.add(new DimensionRegionKey(dimension, regionKey(regionX, regionZ)));
 
         Map<ChunkPos, RegionTexture> regions = regionsByDimension.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
         RegionTexture region = regions.computeIfAbsent(regionPos, key -> new RegionTexture(key, dimension));
         region.updateChunk(chunkX & 31, chunkZ & 31, colors);
+        region.lastUsed = ++regionUseClock;
+    }
+
+    private static long regionKey(int regionX, int regionZ) {
+        return (((long) regionX) << 32) | (regionZ & 0xffffffffL);
+    }
+
+    /**
+     * Creates textures for the map regions inside the viewport that have data but were evicted.
+     * Region textures are only a cache; {@code chunkData} is the source they are rebuilt from.
+     */
+    public static void ensureRegionsForViewport(String dimension, int minRegionX, int maxRegionX,
+                                                int minRegionZ, int maxRegionZ) {
+        if (!WorldMapConfig.showExploredAreas()) return;
+        long columns = (long) maxRegionX - minRegionX + 1;
+        long rows = (long) maxRegionZ - minRegionZ + 1;
+        // A zoomed-out map can span thousands of regions. Rebuilding all of them at once would
+        // spike memory, so only the tiles that already exist are drawn in that case.
+        if (columns <= 0 || rows <= 0 || columns * rows > 4096) return;
+        Map<ChunkPos, RegionTexture> regions = regionsByDimension.get(dimension);
+        for (int regionX = minRegionX; regionX <= maxRegionX; regionX++) {
+            for (int regionZ = minRegionZ; regionZ <= maxRegionZ; regionZ++) {
+                ChunkPos regionPos = new ChunkPos(regionX, regionZ);
+                if (regions != null && regions.containsKey(regionPos)) continue;
+                if (!regionsWithData.contains(new DimensionRegionKey(dimension, regionKey(regionX, regionZ)))) continue;
+                createRegionFromData(dimension, regionX, regionZ);
+            }
+        }
+    }
+
+    private static void createRegionFromData(String dimension, int regionX, int regionZ) {
+        Map<ChunkPos, RegionTexture> regions = regionsByDimension.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
+        RegionTexture region = regions.computeIfAbsent(new ChunkPos(regionX, regionZ),
+            key -> new RegionTexture(key, dimension));
+        int baseChunkX = regionX * 32;
+        int baseChunkZ = regionZ * 32;
+        for (int localZ = 0; localZ < 32; localZ++) {
+            for (int localX = 0; localX < 32; localX++) {
+                ChunkData data = chunkData.get(new DimensionChunkKey(dimension,
+                    chunkKey(baseChunkX + localX, baseChunkZ + localZ)));
+                // Empty image pixels are already transparent, so hidden chunks are skipped.
+                if (data == null || !isVisible(data.explorers())) continue;
+                region.updateChunk(localX, localZ, data.colors());
+            }
+        }
+        region.lastUsed = ++regionUseClock;
+    }
+
+    /** Marks a region as used now so the cache keeps recently viewed tiles. */
+    public static void touchRegion(RegionTexture region) {
+        region.lastUsed = ++regionUseClock;
+    }
+
+    /** Drops the least recently used region textures once the cache exceeds its limit. */
+    public static void evictIdleRegions() {
+        int total = 0;
+        for (Map<ChunkPos, RegionTexture> regions : regionsByDimension.values()) {
+            total += regions.size();
+        }
+        if (total <= MAX_REGION_TEXTURES) return;
+
+        List<RegionTexture> all = new java.util.ArrayList<>(total);
+        for (Map<ChunkPos, RegionTexture> regions : regionsByDimension.values()) {
+            all.addAll(regions.values());
+        }
+        all.sort(java.util.Comparator.comparingLong(region -> region.lastUsed));
+        int removeCount = total - MAX_REGION_TEXTURES;
+        for (int index = 0; index < removeCount && index < all.size(); index++) {
+            RegionTexture region = all.get(index);
+            Map<ChunkPos, RegionTexture> owner = regionsByDimension.get(region.dimension);
+            if (owner == null) continue;
+            if (owner.remove(region.regionPos, region)) {
+                region.close();
+            }
+        }
+    }
+
+    /** Whether this dimension has any explored map data, even if its textures were evicted. */
+    public static boolean hasRegions(String dimension) {
+        for (DimensionRegionKey key : regionsWithData) {
+            if (key.dimension().equals(dimension)) return true;
+        }
+        return false;
     }
 
     /** Apply a locally extracted chunk and protect it from stale network copies. */
@@ -307,6 +413,7 @@ public class ClientMapManager {
 
     public static class RegionTexture {
         private final ChunkPos regionPos;
+        private final String dimension;
         private final int rx;
         private final int rz;
         private final String textureDimensionKey;
@@ -314,9 +421,11 @@ public class ClientMapManager {
         private DynamicTexture texture;
         private Identifier textureLocation;
         private boolean isDirty = false;
+        private long lastUsed = 0L;
 
         public RegionTexture(ChunkPos regionPos, String dimension) {
             this.regionPos = regionPos;
+            this.dimension = dimension;
             this.rx = regionPos.getMinBlockX() >> 4;
             this.rz = regionPos.getMinBlockZ() >> 4;
             this.textureDimensionKey = java.util.UUID.nameUUIDFromBytes(dimension.getBytes(java.nio.charset.StandardCharsets.UTF_8))

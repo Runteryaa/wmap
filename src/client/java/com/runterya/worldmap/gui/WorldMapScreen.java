@@ -174,6 +174,12 @@ public class WorldMapScreen extends Screen {
         // Render map regions
         if (WorldMapConfig.showExploredAreas()) {
             String mapDimension = currentMapDimension(currentDim);
+            int minRegionX = toRegionCoordinate(-centerX / scale - panX);
+            int maxRegionX = toRegionCoordinate((this.width - centerX) / scale - panX);
+            int minRegionZ = toRegionCoordinate(-centerY / scale - panY);
+            int maxRegionZ = toRegionCoordinate((this.height - centerY) / scale - panY);
+            ClientMapManager.ensureRegionsForViewport(mapDimension, minRegionX, maxRegionX, minRegionZ, maxRegionZ);
+
             Map<ChunkPos, ClientMapManager.RegionTexture> regions = ClientMapManager.getRegions(mapDimension);
             for (Map.Entry<ChunkPos, ClientMapManager.RegionTexture> entry : regions.entrySet()) {
                 ChunkPos regionPos = entry.getKey();
@@ -185,11 +191,15 @@ public class WorldMapScreen extends Screen {
 
                 Identifier textureLocation = texture.getTextureLocation();
                 if (textureLocation != null) {
+                    ClientMapManager.touchRegion(texture);
                     // Draw 512x512 region texture (id, x0, y0, x1, y1, u0, u1, v0, v1)
                     graphics.blit(textureLocation, worldX, worldZ, worldX + 512, worldZ + 512,
                         0.0f, 1.0f, 0.0f, 1.0f);
                 }
             }
+            // Region textures are only a cache over the received map data, so the oldest ones
+            // can be dropped once the player has moved far enough away.
+            ClientMapManager.evictIdleRegions();
         }
 
         // Render waypoints (will be drawn in screen space later to prevent scaling)
@@ -272,6 +282,11 @@ public class WorldMapScreen extends Screen {
     }
 
     /** Skip off-screen map regions before requesting their texture upload. */
+    /** Converts a world coordinate to the region (512 block tile) that contains it. */
+    private static int toRegionCoordinate(double worldCoordinate) {
+        return (int) Math.floor(worldCoordinate / 512.0);
+    }
+
     private boolean isRegionVisible(double worldX, double worldZ, int centerX, int centerY) {
         double left = centerX + (worldX + panX) * scale;
         double top = centerY + (worldZ + panY) * scale;
@@ -413,7 +428,7 @@ public class WorldMapScreen extends Screen {
             int highestMappedLayer = ClientMapManager.getKnownDimensions().stream()
                 .filter(NetherMapView::isCaveLayerDimension)
                 .filter(storageDimension -> NetherMapView.gameDimension(storageDimension).equals(dimension))
-                .filter(storageDimension -> !ClientMapManager.getRegions(storageDimension).isEmpty())
+                .filter(storageDimension -> ClientMapManager.hasRegions(storageDimension))
                 .mapToInt(NetherMapView::getCaveLayerY)
                 .filter(layerY -> layerY != Integer.MIN_VALUE && layerY <= highestAllowedLayer)
                 .max()

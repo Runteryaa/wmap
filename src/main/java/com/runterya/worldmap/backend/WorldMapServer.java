@@ -62,7 +62,18 @@ public class WorldMapServer {
 
     /** Latest client-resolved colors; also serves joins while disk persistence is pending. */
     private record DimensionChunkKey(String dimension, long chunkKey) {}
-    private static final java.util.Map<DimensionChunkKey, int[]> clientTintedChunks = new ConcurrentHashMap<>();
+    /**
+     * Latest client-tinted colors for chunks seen this session. It is a cache in front of the
+     * world storage, so it is bounded: evicted entries fall back to {@link MapStorage}.
+     */
+    private static final int MAX_CLIENT_TINTED_CHUNKS = 32768;
+    private static final java.util.Map<DimensionChunkKey, int[]> clientTintedChunks =
+        java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<DimensionChunkKey, int[]> eldest) {
+                return size() > MAX_CLIENT_TINTED_CHUNKS;
+            }
+        });
     private static final java.util.Map<UUID, MapSyncTransfer> mapTransfers = new ConcurrentHashMap<>();
 
     private record SyncChunk(String dimension, int chunkX, int chunkZ) {}

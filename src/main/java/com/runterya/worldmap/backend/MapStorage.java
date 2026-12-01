@@ -27,12 +27,22 @@ public class MapStorage {
     /** Size of one explorer record: chunk key, then the two halves of the player UUID. */
     private static final int EXPLORER_RECORD_BYTES = Long.BYTES * 3;
     private static final int MAX_CHUNKS_PER_FLUSH = 512;
+    /** Color cache size. Chunks beyond this are read back from the region files on demand. */
+    private static final int MAX_CACHED_CHUNKS = 32768;
     private static final int MAX_EXPLORERS_PER_FLUSH = 4096;
     private final Path storageDir;
     public record ExploredChunk(String dimension, int chunkX, int chunkZ, Set<UUID> explorers) {}
     private record DimensionChunkKey(String dimension, long chunkKey) {}
     // Cache of loaded chunk colors, isolated by dimension and chunk coordinates.
-    private final Map<DimensionChunkKey, int[]> chunks = new ConcurrentHashMap<>();
+    // Access order is tracked so the least recently used chunks are dropped first; the
+    // region files stay authoritative, so an evicted chunk is simply read again later.
+    private final Map<DimensionChunkKey, int[]> chunks =
+        new java.util.LinkedHashMap<>(1024, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<DimensionChunkKey, int[]> eldest) {
+                return size() > MAX_CACHED_CHUNKS;
+            }
+        };
     private final Map<DimensionChunkKey, Set<UUID>> explorers = new ConcurrentHashMap<>();
     private final Set<String> loadedExplorerDimensions = ConcurrentHashMap.newKeySet();
     private final Map<DimensionChunkKey, int[]> dirtyChunks = new ConcurrentHashMap<>();
@@ -62,7 +72,12 @@ public class MapStorage {
         DimensionChunkKey dimensionChunkKey = new DimensionChunkKey(dimension, key);
         int[] colors = chunks.get(dimensionChunkKey);
         if (colors == null) {
-            colors = loadChunk(dimension, chunkX, chunkZ);
+            // A chunk can be evicted from the cache while its write is still queued. Prefer that
+            // fresh copy over the older one still on disk.
+            colors = dirtyChunks.get(dimensionChunkKey);
+            if (colors == null) {
+                colors = loadChunk(dimension, chunkX, chunkZ);
+            }
             if (colors != null) {
                 chunks.put(dimensionChunkKey, colors);
             }
