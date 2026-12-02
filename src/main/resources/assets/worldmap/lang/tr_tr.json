@@ -119,6 +119,7 @@
   "worldmap.waypoint_menu.remove": "Kaldır",
   "worldmap.waypoint_menu.back": "Geri",
   "worldmap.waypoint_menu.removed": "İşaret noktası kaldırıldı!",
+  "worldmap.waypoint.rejected": "Burada paylaşılan işaret noktalarını değiştiremezsin.",
   "worldmap.waypoint_menu.invalid_dimension": "Bu işaret noktasının boyut kimliği geçersiz.",
   "worldmap.waypoint_menu.category": "Kategori: %s",
   "worldmap.waypoint_menu.note": "Not: %s",

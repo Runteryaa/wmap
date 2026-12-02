@@ -91,4 +91,28 @@ class PayloadCodecTest {
             buffer.release();
         }
     }
+
+    @Test
+    void serverPolicyRoundTripsPerDimensionOverrides() {
+        ServerPolicyPayload original = new ServerPolicyPayload(
+            true, false, true,
+            com.runterya.worldmap.backend.WorldMapServerConfig.WaypointEditPolicy.CREATOR_ONLY,
+            List.of(new ServerPolicyPayload.DimensionPolicy(
+                "some_mod:custom_dimension", false, true,
+                com.runterya.worldmap.backend.WorldMapServerConfig.WaypointEditPolicy.OPERATORS_ONLY)));
+
+        FriendlyByteBuf buffer = newBuffer();
+        try {
+            ServerPolicyPayload.CODEC.encode(buffer, original);
+            ServerPolicyPayload decoded = ServerPolicyPayload.CODEC.decode(buffer);
+
+            assertEquals(original.shareMap(), decoded.shareMap());
+            assertEquals(original.shareWaypoints(), decoded.shareWaypoints());
+            assertEquals(original.operator(), decoded.operator());
+            assertEquals(original.waypointEditPolicy(), decoded.waypointEditPolicy());
+            assertEquals(original.dimensions(), decoded.dimensions());
+        } finally {
+            buffer.release();
+        }
+    }
 }

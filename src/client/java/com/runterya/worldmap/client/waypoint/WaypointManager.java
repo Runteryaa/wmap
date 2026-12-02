@@ -184,6 +184,87 @@ public class WaypointManager {
         }
     }
 
+    /**
+     * Server policy for shared waypoints, resolved per dimension. The server enforces the same
+     * rules; this copy only exists so the UI does not offer an action that would be rejected.
+     */
+    private record DimensionPolicy(
+        boolean shareMap,
+        boolean shareWaypoints,
+        com.runterya.worldmap.backend.WorldMapServerConfig.WaypointEditPolicy editPolicy
+    ) {}
+
+    private static boolean serverShareMap = true;
+    private static boolean serverShareWaypoints = true;
+    private static boolean serverOperator;
+    private static com.runterya.worldmap.backend.WorldMapServerConfig.WaypointEditPolicy
+        serverDefaultEditPolicy = com.runterya.worldmap.backend.WorldMapServerConfig.WaypointEditPolicy.ANYONE;
+    private static java.util.Map<String, DimensionPolicy> serverDimensionPolicies = java.util.Map.of();
+
+    public static void applyServerPolicy(com.runterya.worldmap.network.ServerPolicyPayload payload) {
+        serverShareMap = payload.shareMap();
+        serverShareWaypoints = payload.shareWaypoints();
+        serverOperator = payload.operator();
+        serverDefaultEditPolicy = payload.waypointEditPolicy();
+        java.util.Map<String, DimensionPolicy> policies = new java.util.HashMap<>();
+        for (var entry : payload.dimensions()) {
+            policies.put(entry.dimension(), new DimensionPolicy(
+                entry.shareMap(), entry.shareWaypoints(), entry.waypointEditPolicy()));
+        }
+        serverDimensionPolicies = java.util.Map.copyOf(policies);
+    }
+
+    /** Back to permissive defaults so a new server starts from what the vanilla mod allows. */
+    public static void clearServerPolicy() {
+        serverShareMap = true;
+        serverShareWaypoints = true;
+        serverOperator = false;
+        serverDefaultEditPolicy = com.runterya.worldmap.backend.WorldMapServerConfig.WaypointEditPolicy.ANYONE;
+        serverDimensionPolicies = java.util.Map.of();
+    }
+
+    private static DimensionPolicy policyFor(String dimension) {
+        String key = dimension == null ? "" : com.runterya.worldmap.backend.NetherMapView.gameDimension(dimension);
+        DimensionPolicy policy = serverDimensionPolicies.get(key);
+        return policy != null ? policy
+            : new DimensionPolicy(serverShareMap, serverShareWaypoints, serverDefaultEditPolicy);
+    }
+
+    /** Whether this server shares map data for the dimension; when off, nothing is requested. */
+    public static boolean sharesMapIn(String dimension) {
+        return policyFor(dimension).shareMap();
+    }
+
+    /** Whether shared waypoints of this dimension are visible and editable at all. */
+    public static boolean sharesWaypointsIn(String dimension) {
+        return policyFor(dimension).shareWaypoints();
+    }
+
+    /** Whether this client may create a new public waypoint in the given dimension. */
+    public static boolean canCreateSharedWaypointIn(String dimension) {
+        DimensionPolicy policy = policyFor(dimension);
+        if (!policy.shareWaypoints()) return false;
+        return policy.editPolicy()
+            != com.runterya.worldmap.backend.WorldMapServerConfig.WaypointEditPolicy.OPERATORS_ONLY
+            || serverOperator;
+    }
+
+    /** Whether this client may edit or delete this waypoint; local waypoints are always editable. */
+    public static boolean canEditWaypoint(Waypoint waypoint) {
+        if (waypoint == null || !waypoint.isGlobal()) return true;
+        DimensionPolicy policy = policyFor(waypoint.getDimension());
+        if (!policy.shareWaypoints()) return false;
+        return switch (policy.editPolicy()) {
+            case ANYONE -> true;
+            case CREATOR_ONLY -> {
+                String creator = waypoint.getCreatorUuid();
+                var player = net.minecraft.client.Minecraft.getInstance().player;
+                yield creator.isEmpty() || (player != null && creator.equals(player.getUUID().toString()));
+            }
+            case OPERATORS_ONLY -> serverOperator;
+        };
+    }
+
     public static List<Waypoint> getWaypoints() {
         String currentWorldId = ClientMapStorage.getWaypointWorldId();
         // World id is null before a world is joined; the filter below handles that.

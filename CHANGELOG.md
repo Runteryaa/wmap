@@ -4,6 +4,51 @@ All notable changes to WorldMap. Versions follow `mod_version` in
 `gradle.properties`; each release is published as one jar per supported
 Minecraft version.
 
+## 1.5.0
+
+### Server configuration
+- Servers now read their settings from the existing `config/worldmap.json`. They
+  are server-wide (one policy for every world), every key is optional, and a
+  server without the keys behaves exactly like earlier versions. Client settings
+  in the same file are preserved.
+- `shareMap` and `shareWaypoints` can be switched off, `waypointEditPolicy`
+  chooses between `ANYONE`, `CREATOR_ONLY` and `OPERATORS_ONLY`, and the join
+  sync radius, live update distance, per-player rate limits and the maximum
+  number of shared waypoints are configurable.
+- Every map and waypoint setting can be overridden per dimension under
+  `dimensions`, keyed by dimension id, so dimensions added by other mods work
+  too. A layered map key such as `minecraft:the_nether#worldmap:nether_cave_y_40_v1`
+  is treated as its game dimension.
+- Out-of-range numbers are clamped and wrong types fall back to the defaults
+  with a warning, so a typo cannot silently disable a limit.
+
+### Security
+- Color reports are only accepted for chunks the reporting player can currently
+  see. The server cannot compute biome tints itself, so before this check a
+  modified client could paint arbitrary chunks onto every other player's map.
+- Shared waypoint edits are authorized on the server for every packet, not only
+  in the map screen.
+- The client now receives the server policy on join and after `/wmap reload`, so
+  Edit/Remove are hidden on waypoints the player may not change and the Public
+  toggle disappears when sharing is off.
+- Live map updates now also reach layered dimensions. The old check compared the
+  player's game dimension with the storage key, which never matched a cave layer.
+
+### Added
+- `/wmap status`, `/wmap stats` and `/wmap reload`, available to operators and
+  the console.
+- `ServerPolicyPayload` (`worldmap:server_policy`) to carry the resolved policy
+  to the client.
+
+### Tests
+- Nine tests for the server config: defaults, per-dimension inheritance, modded
+  and storage dimension keys, clamping, rejected types and policies.
+- Four tests for the per-player rate limiter (limit, window reset, separate
+  players, zero meaning reject everything).
+- Three tests for the waypoint edit policies, including old waypoints without a
+  recorded creator.
+- A round trip test for the new policy payload.
+
 ## 1.4.20-beta
 
 ### CI

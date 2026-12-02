@@ -7,6 +7,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerPlayer;
@@ -84,39 +85,15 @@ public class WorldMapServer {
     private static final int MAX_BLOCK_COORDINATE = 30_000_000;
     private static final int MIN_BLOCK_Y = -2048;
     private static final int MAX_BLOCK_Y = 4096;
-    private static final int MAX_WAYPOINT_EDITS_PER_MINUTE = 60;
-    private static final int MAX_CHUNK_REPORTS_PER_SECOND = 200;
-    /** Live chunk updates only go to players within this many chunks (2048 blocks). */
-    private static final int MAX_LIVE_UPDATE_CHUNK_DISTANCE = 128;
-    /**
-     * Chunks around the player that the server sends immediately on join. Everything farther away
-     * is fetched only when the client's map scrolls there, which keeps joining a world with a
-     * huge archive cheap. The client's own disk archive covers its past visits instantly.
-     */
-    private static final int MAX_JOIN_SYNC_CHUNK_DISTANCE = 512;
-    private static final int MAX_REGION_REQUESTS_PER_SECOND = 8;
     private static final long WAYPOINT_WINDOW_MILLIS = 60_000L;
     private static final long CHUNK_REPORT_WINDOW_MILLIS = 1_000L;
-    private static final Map<UUID, RateWindow> waypointEditRates = new ConcurrentHashMap<>();
-    private static final Map<UUID, RateWindow> chunkReportRates = new ConcurrentHashMap<>();
-    private static final Map<UUID, RateWindow> regionRequestRates = new ConcurrentHashMap<>();
+    private static final Map<UUID, RateLimiter.Window> waypointEditRates = new ConcurrentHashMap<>();
+    private static final Map<UUID, RateLimiter.Window> chunkReportRates = new ConcurrentHashMap<>();
+    private static final Map<UUID, RateLimiter.Window> regionRequestRates = new ConcurrentHashMap<>();
 
-    /** Simple fixed-window counter; only touched from the server thread. */
-    private static final class RateWindow {
-        private long windowStart;
-        private int count;
-    }
-
-    private static boolean allow(Map<UUID, RateWindow> windows, UUID player, int limit, long windowMillis) {
-        long now = System.currentTimeMillis();
-        RateWindow window = windows.computeIfAbsent(player, ignored -> new RateWindow());
-        if (now - window.windowStart >= windowMillis) {
-            window.windowStart = now;
-            window.count = 0;
-        }
-        if (window.count >= limit) return false;
-        window.count++;
-        return true;
+    private static boolean allow(Map<UUID, RateLimiter.Window> windows, UUID player, int limit,
+            long windowMillis) {
+        return RateLimiter.allow(windows, player, limit, windowMillis);
     }
 
     /** Trims and shortens free text from a packet so a client cannot store unbounded strings. */
@@ -133,6 +110,53 @@ public class WorldMapServer {
 
     private static boolean isValidDimensionId(String dimension) {
         return dimension != null && !dimension.isEmpty() && dimension.length() <= MAX_DIMENSION_ID;
+    }
+
+    private static boolean isOperator(ServerPlayer player) {
+        MinecraftServer server = player.level().getServer();
+        if (server == null) return false;
+        var nameAndId = new net.minecraft.server.players.NameAndId(
+            player.getUUID(), player.getName().getString());
+        return server.getProfilePermissions(nameAndId)
+            .hasPermission(net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER);
+    }
+
+    /** Tells the sender why a shared waypoint change was dropped, once per rejected packet. */
+    private static void rejectWaypointEdit(ServerPlayer sender) {
+        sender.sendSystemMessage(Component.translatable("worldmap.waypoint.rejected"));
+    }
+
+    /**
+     * Whether this player may change a shared waypoint. The policy is enforced here and not only in
+     * the client UI, because a modified client can always send the packet itself.
+     */
+    private static boolean mayEditSharedWaypoint(ServerPlayer sender,
+            WorldMapServerConfig.WaypointEditPolicy policy, String creatorUuid) {
+        return mayEditSharedWaypoint(policy, sender.getUUID().toString(), creatorUuid, isOperator(sender));
+    }
+
+    /** Policy decision without a live player, so every branch can be tested directly. */
+    static boolean mayEditSharedWaypoint(WorldMapServerConfig.WaypointEditPolicy policy,
+            String senderUuid, String creatorUuid, boolean operator) {
+        return switch (policy) {
+            case ANYONE -> true;
+            case CREATOR_ONLY -> creatorUuid == null || creatorUuid.isEmpty()
+                || creatorUuid.equals(senderUuid);
+            case OPERATORS_ONLY -> operator;
+        };
+    }
+
+    /**
+     * The server cannot derive biome tints itself, so colors come from clients. That makes the
+     * sender the only check: a report is only accepted for a chunk the player can actually see.
+     * The small margin covers a report that arrives a tick after the chunk left the tracking view.
+     */
+    private static boolean isChunkVisibleTo(ServerPlayer player, MinecraftServer server,
+            int chunkX, int chunkZ) {
+        if (player.getChunkTrackingView().contains(chunkX, chunkZ)) return true;
+        int viewDistance = server.getPlayerList().getViewDistance() + 2;
+        return squaredDistance(chunkX, chunkZ, player.chunkPosition().x(), player.chunkPosition().z())
+            <= (long) viewDistance * viewDistance;
     }
 
     private static final java.util.Map<UUID, MapSyncTransfer> mapTransfers = new ConcurrentHashMap<>();
@@ -235,6 +259,9 @@ public class WorldMapServer {
 
 
     public static void init() {
+        // Server-wide settings: one file for every world, with optional per-dimension overrides.
+        WorldMapServerConfig.load();
+
         ServerPlayNetworking.registerGlobalReceiver(MapColorReportPayload.ID, (payload, context) -> {
             context.server().execute(() -> {
                 if (!MODDED_PLAYERS.contains(context.player().getUUID()) || payload.colors().length != 256) {
@@ -245,8 +272,19 @@ public class WorldMapServer {
                     || Math.abs((long) payload.chunkZ()) * 16 > MAX_BLOCK_COORDINATE) {
                     return;
                 }
-                if (!allow(chunkReportRates, context.player().getUUID(), MAX_CHUNK_REPORTS_PER_SECOND,
+                // Map sharing can be switched off for the whole server or for one dimension.
+                if (!WorldMapServerConfig.settingsFor(payload.dimension()).shareMap()) {
+                    return;
+                }
+                if (!allow(chunkReportRates, context.player().getUUID(),
+                        WorldMapServerConfig.get().maxChunkReportsPerSecond(),
                         CHUNK_REPORT_WINDOW_MILLIS)) {
+                    return;
+                }
+                // A modified client could otherwise paint any chunk it likes onto every other
+                // player's map. Only chunks the sender can see are accepted.
+                if (!isChunkVisibleTo(context.player(), context.server(),
+                        payload.chunkX(), payload.chunkZ())) {
                     return;
                 }
                 // Client biome color resources are authoritative for map tinting;
@@ -302,13 +340,17 @@ public class WorldMapServer {
                 MODDED_PLAYERS.add(context.player().getUUID());
                 ServerPlayer player = context.player();
 
+                // Tell the client what this server allows before any shared data arrives, so the
+                // map screen never offers an action the server would silently reject.
+                sendServerPolicy(player);
+
                 // Restore all discovered shared chunks first, then fill any older
                 // map-only chunks that have no ownership record from the current view.
                 enqueuePlayerView(player, ChunkTrackingView.EMPTY, player.getChunkTrackingView());
                 sendDiscoveredMaps(server, player);
                 lastChunkView.put(player.getUUID(), player.getChunkTrackingView());
                 lastPlayerDimension.put(player.getUUID(), player.level().dimension().identifier().toString());
-                
+
                 // Sync global waypoints
                 sendGlobalWaypoints(player, new SyncGlobalWaypointsPayload(globalWaypoints));
             });
@@ -318,8 +360,9 @@ public class WorldMapServer {
             ServerPlayer sender = context.player();
             context.server().execute(() -> {
                 if (!MODDED_PLAYERS.contains(sender.getUUID())) return;
-                if (!allow(waypointEditRates, sender.getUUID(), MAX_WAYPOINT_EDITS_PER_MINUTE,
-                        WAYPOINT_WINDOW_MILLIS)) {
+                WorldMapServerConfig serverConfig = WorldMapServerConfig.get();
+                if (!allow(waypointEditRates, sender.getUUID(),
+                        serverConfig.maxWaypointEditsPerMinute(), WAYPOINT_WINDOW_MILLIS)) {
                     return;
                 }
 
@@ -329,13 +372,21 @@ public class WorldMapServer {
                 String note = clampText(payload.note(), MAX_WAYPOINT_NOTE);
                 String dimension = clampText(payload.dimension(), MAX_DIMENSION_ID);
                 String icon = payload.icon();
+                WorldMapServerConfig.DimensionSettings settings =
+                    WorldMapServerConfig.settingsFor(dimension);
 
                 boolean changed = switch (payload.action()) {
                     case ADD -> {
+                        if (!settings.shareWaypoints()
+                            || !mayEditSharedWaypoint(sender, settings.waypointEditPolicy(), "")) {
+                            rejectWaypointEdit(sender);
+                            yield false;
+                        }
                         if (name.isEmpty() || !isValidDimensionId(dimension)
                             || !isValidWaypointPosition(payload.x(), payload.y(), payload.z())) {
                             yield false;
                         }
+                        if (globalWaypoints.size() >= serverConfig.maxGlobalWaypoints()) yield false;
                         globalWaypoints.add(new SyncGlobalWaypointsPayload.GlobalWaypoint(
                             UUID.randomUUID().toString(), name, payload.x(), payload.y(), payload.z(),
                             payload.color(), dimension, icon, category, note,
@@ -347,6 +398,15 @@ public class WorldMapServer {
                         int index = findGlobalWaypoint(payload.id());
                         if (index < 0) yield false;
                         SyncGlobalWaypointsPayload.GlobalWaypoint old = globalWaypoints.get(index);
+                        // The policy of the waypoint's own dimension applies, not the one the
+                        // client claims to be editing into.
+                        WorldMapServerConfig.DimensionSettings oldSettings =
+                            WorldMapServerConfig.settingsFor(old.dimension());
+                        if (!oldSettings.shareWaypoints() || !settings.shareWaypoints()
+                            || !mayEditSharedWaypoint(sender, oldSettings.waypointEditPolicy(), old.creatorUuid())) {
+                            rejectWaypointEdit(sender);
+                            yield false;
+                        }
                         if (name.isEmpty() || !isValidDimensionId(dimension)
                             || !isValidWaypointPosition(payload.x(), payload.y(), payload.z())) {
                             yield false;
@@ -361,6 +421,13 @@ public class WorldMapServer {
                     case REMOVE -> {
                         int index = findGlobalWaypoint(payload.id());
                         if (index < 0) yield false;
+                        SyncGlobalWaypointsPayload.GlobalWaypoint old = globalWaypoints.get(index);
+                        WorldMapServerConfig.DimensionSettings oldSettings =
+                            WorldMapServerConfig.settingsFor(old.dimension());
+                        if (!mayEditSharedWaypoint(sender, oldSettings.waypointEditPolicy(), old.creatorUuid())) {
+                            rejectWaypointEdit(sender);
+                            yield false;
+                        }
                         globalWaypoints.remove(index);
                         yield true;
                     }
@@ -371,6 +438,8 @@ public class WorldMapServer {
                 SyncGlobalWaypointsPayload syncPayload = new SyncGlobalWaypointsPayload(new ArrayList<>(globalWaypoints));
                 for (ServerPlayer player : context.server().getPlayerList().getPlayers()) {
                     if (MODDED_PLAYERS.contains(player.getUUID())) {
+                        // Each client only receives the waypoints of dimensions this server shares,
+                        // so turning sharing off for one dimension hides its waypoints everywhere.
                         sendGlobalWaypoints(player, syncPayload);
                     }
                 }
@@ -389,7 +458,9 @@ public class WorldMapServer {
                         return;
                     }
                     if (!isValidDimensionId(payload.dimension())) return;
-                    if (!allow(regionRequestRates, player.getUUID(), MAX_REGION_REQUESTS_PER_SECOND,
+                    if (!WorldMapServerConfig.settingsFor(payload.dimension()).shareMap()) return;
+                    if (!allow(regionRequestRates, player.getUUID(),
+                            WorldMapServerConfig.get().maxRegionRequestsPerSecond(),
                             CHUNK_REPORT_WINDOW_MILLIS)) {
                         return;
                     }
@@ -501,6 +572,16 @@ public class WorldMapServer {
         return storage != null;
     }
 
+    /** Runs a disk task off the server thread; used by the stats command. */
+    public static void submitIo(Runnable task) {
+        // A virtual thread keeps a slow diagnostic scan from blocking the map's own write queue.
+        Thread.ofVirtual().name("worldmap-diagnostics").start(task);
+    }
+
+    public static int globalWaypointCount() {
+        return globalWaypoints.size();
+    }
+
     private static int findGlobalWaypoint(String id) {
         if (id == null || id.isEmpty()) return -1;
         for (int i = 0; i < globalWaypoints.size(); i++) {
@@ -510,10 +591,16 @@ public class WorldMapServer {
     }
 
     private static void sendGlobalWaypoints(ServerPlayer player, SyncGlobalWaypointsPayload payload) {
-        ServerPlayNetworking.send(player, payload);
+        // Sharing can be switched off for one dimension without deleting its waypoints, so the
+        // client only ever sees the dimensions this server currently shares.
+        List<SyncGlobalWaypointsPayload.GlobalWaypoint> visible = payload.waypoints().stream()
+            .filter(waypoint -> WorldMapServerConfig.settingsFor(waypoint.dimension()).shareWaypoints())
+            .toList();
+        SyncGlobalWaypointsPayload filtered = new SyncGlobalWaypointsPayload(new ArrayList<>(visible));
+        ServerPlayNetworking.send(player, filtered);
         if (ServerPlayNetworking.canSend(player, com.runterya.worldmap.network.SyncGlobalWaypointOwnersPayload.ID)) {
             List<com.runterya.worldmap.network.SyncGlobalWaypointOwnersPayload.WaypointOwner> owners =
-                payload.waypoints().stream()
+                filtered.waypoints().stream()
                     .map(wp -> new com.runterya.worldmap.network.SyncGlobalWaypointOwnersPayload.WaypointOwner(
                         wp.id(), wp.creatorUuid(), wp.creatorName()))
                     .toList();
@@ -522,11 +609,45 @@ public class WorldMapServer {
         }
     }
 
+    /** Sends the server's current policy to one player, resolved for that player. */
+    private static void sendServerPolicy(ServerPlayer player) {
+        if (!ServerPlayNetworking.canSend(player, com.runterya.worldmap.network.ServerPolicyPayload.ID)) {
+            return;
+        }
+        WorldMapServerConfig config = WorldMapServerConfig.get();
+        WorldMapServerConfig.DimensionSettings fallback = config.resolve("");
+        boolean operator = isOperator(player);
+        List<com.runterya.worldmap.network.ServerPolicyPayload.DimensionPolicy> dimensions =
+            config.overriddenDimensions().entrySet().stream()
+                .map(entry -> new com.runterya.worldmap.network.ServerPolicyPayload.DimensionPolicy(
+                    entry.getKey(),
+                    entry.getValue().shareMap(),
+                    entry.getValue().shareWaypoints(),
+                    entry.getValue().waypointEditPolicy()))
+                .toList();
+        ServerPlayNetworking.send(player, new com.runterya.worldmap.network.ServerPolicyPayload(
+            fallback.shareMap(), fallback.shareWaypoints(), operator,
+            fallback.waypointEditPolicy(), dimensions));
+    }
+
+    /** Re-sends the policy to everyone, used after {@code /wmap reload}. */
+    public static void refreshServerPolicies(MinecraftServer server) {
+        if (server == null) return;
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (!MODDED_PLAYERS.contains(player.getUUID())) continue;
+            sendServerPolicy(player);
+            sendGlobalWaypoints(player, new SyncGlobalWaypointsPayload(new ArrayList<>(globalWaypoints)));
+        }
+    }
+
     /**
      * Send already known map data for newly visible chunks. Clients report freshly
      * loaded chunks after extracting them with their vanilla client resources.
      */
     private static void enqueuePlayerView(ServerPlayer player, ChunkTrackingView oldView, ChunkTrackingView newView) {
+        if (!WorldMapServerConfig.settingsFor(player.level().dimension().identifier().toString()).shareMap()) {
+            return;
+        }
         MapSyncTransfer transfer = mapTransfers.computeIfAbsent(player.getUUID(), ignored -> new MapSyncTransfer());
         List<SyncChunk> nearby = new ArrayList<>();
         ChunkTrackingView.difference(oldView, newView,
@@ -590,15 +711,20 @@ public class WorldMapServer {
             ? NetherMapView.getPlayerLayerY(dimension, player.blockPosition().getY(),
                 player.level().getMinY(), player.level().getMaxY())
             : Integer.MIN_VALUE;
+        // Only the area around the player is pushed on join; the rest is asked for as the map
+        // scrolls. The radius and sharing flag come from the server config and can differ per
+        // dimension, so each chunk is measured against its own dimension's radius.
         ioExecutor.submit(() -> {
-            long maxDistanceSquared = (long) MAX_JOIN_SYNC_CHUNK_DISTANCE * MAX_JOIN_SYNC_CHUNK_DISTANCE;
             List<SyncChunk> discovered = activeStorage.getDiscoveredChunkPositions().stream()
                 .map(chunk -> new SyncChunk(chunk.dimension(), chunk.chunkX(), chunk.chunkZ()))
-                // Only the area around the player is pushed on join. The rest is asked for as the
-                // map scrolls, so joining a server with a huge archive is no longer a full
-                // transfer of that archive.
-                .filter(chunk -> squaredDistance(chunk.chunkX(), chunk.chunkZ(),
-                    playerChunkX, playerChunkZ) <= maxDistanceSquared)
+                .filter(chunk -> {
+                    WorldMapServerConfig.DimensionSettings chunkSettings =
+                        WorldMapServerConfig.settingsFor(chunk.dimension());
+                    if (!chunkSettings.shareMap()) return false;
+                    long radius = chunkSettings.joinSyncRadiusChunks();
+                    return squaredDistance(chunk.chunkX(), chunk.chunkZ(),
+                        playerChunkX, playerChunkZ) <= radius * radius;
+                })
                 .sorted(Comparator.comparingInt((SyncChunk chunk) -> mapDimensionPriority(
                         chunk.dimension(), dimension, playerLayerY))
                     .thenComparingLong(chunk -> squaredDistance(chunk.chunkX(), chunk.chunkZ(), playerChunkX, playerChunkZ)))
@@ -734,6 +860,7 @@ public class WorldMapServer {
     public static void broadcastMapUpdate(MinecraftServer server, String dimension, int chunkX, int chunkZ, int[] colors,
                                           Set<UUID> explorers) {
         if (MODDED_PLAYERS.isEmpty()) return;
+        if (!WorldMapServerConfig.settingsFor(dimension).shareMap()) return;
         MapUpdatePayload payload = new MapUpdatePayload(dimension, chunkX, chunkZ, colors, List.copyOf(explorers));
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             if (!MODDED_PLAYERS.contains(player.getUUID())) continue;
@@ -750,9 +877,12 @@ public class WorldMapServer {
 
     private static boolean isNearby(ServerPlayer player, String dimension, int chunkX, int chunkZ) {
         String playerDimension = player.level().dimension().identifier().toString();
-        if (!playerDimension.equals(dimension)) return false;
+        // Layered dimensions are stored under keys such as "minecraft:the_nether#worldmap:...",
+        // so compare the game dimension or a cave layer would never receive live updates.
+        if (!playerDimension.equals(NetherMapView.gameDimension(dimension))) return false;
+        int maxDistance = WorldMapServerConfig.settingsFor(dimension).liveUpdateDistanceChunks();
         long dx = (long) player.chunkPosition().x() - chunkX;
         long dz = (long) player.chunkPosition().z() - chunkZ;
-        return dx * dx + dz * dz <= (long) MAX_LIVE_UPDATE_CHUNK_DISTANCE * MAX_LIVE_UPDATE_CHUNK_DISTANCE;
+        return dx * dx + dz * dz <= (long) maxDistance * maxDistance;
     }
 }

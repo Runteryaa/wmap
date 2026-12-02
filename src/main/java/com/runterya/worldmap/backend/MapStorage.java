@@ -82,6 +82,11 @@ public class MapStorage {
         }
     }
 
+    /** Where this storage keeps its region files; used by the stats command. */
+    public Path getStorageDirectory() {
+        return storageDir;
+    }
+
     public synchronized void updateChunk(String dimension, int chunkX, int chunkZ, int[] colors) {
         long key = (((long) chunkX) << 32) | (chunkZ & 0xffffffffL);
         DimensionChunkKey dimensionChunkKey = new DimensionChunkKey(dimension, key);
@@ -155,8 +160,7 @@ public class MapStorage {
         return found;
     }
 
-    /** Flush accumulated map updates, grouping color writes by region file. */
-    public synchronized void flushPending() {
+    /** Flush accumulated map updates, grouping color writes by region file. */    public synchronized void flushPending() {
         Map<RegionKey, List<Map.Entry<DimensionChunkKey, int[]>>> byRegion = new java.util.HashMap<>();
         int chunkCount = 0;
         for (Map.Entry<DimensionChunkKey, int[]> entry : dirtyChunks.entrySet()) {

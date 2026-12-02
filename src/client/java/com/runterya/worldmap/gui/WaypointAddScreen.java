@@ -107,7 +107,7 @@ public class WaypointAddScreen extends Screen {
         });
         this.addRenderableWidget(this.colorField);
 
-        if (WaypointManager.isServerWaypointSharingAvailable()) {
+        if (WaypointManager.canCreateSharedWaypointIn(this.dimension)) {
             this.addRenderableWidget(Button.builder(visibilityLabel(), button -> {
                 this.isGlobal = !this.isGlobal;
                 button.setMessage(visibilityLabel());

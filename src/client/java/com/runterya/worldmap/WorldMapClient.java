@@ -221,6 +221,14 @@ public class WorldMapClient implements ClientModInitializer {
                 ctx.client().execute(() -> WaypointManager.applyGlobalWaypointOwners(payload.owners()))
         );
 
+        net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(
+            com.runterya.worldmap.network.ServerPolicyPayload.ID, (payload, ctx) ->
+                ctx.client().execute(() -> {
+                    WaypointManager.applyServerPolicy(payload);
+                    com.runterya.worldmap.client.ClientMapManager.onServerPolicyChanged();
+                })
+        );
+
         net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(MapUpdatePayload.ID, (payload, ctx) -> {
             ctx.client().execute(() -> {
                 ClientMapManager.UpdateResult result = ClientMapManager.receiveServerUpdate(
@@ -273,6 +281,7 @@ public class WorldMapClient implements ClientModInitializer {
         ClientMapStorage.clearCurrentServer();
         WaypointManager.clearGlobalWaypoints();
         WaypointManager.setServerWaypointSharingAvailable(false);
+        WaypointManager.clearServerPolicy();
         wasDead = false;
 
         // Waypoint labels are client-side entities this mod adds to the level. Once the map is not

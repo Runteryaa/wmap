@@ -250,7 +250,8 @@ public class ClientMapManager {
         ClientMapStorage.saveChunk(mapDimension, chunkX, chunkZ, colors,
             getExplorers(mapDimension, chunkX, chunkZ), result.colorsChanged(), result.explorersChanged());
 
-        if (ClientPlayNetworking.canSend(MapColorReportPayload.ID)) {
+        if (ClientPlayNetworking.canSend(MapColorReportPayload.ID)
+            && com.runterya.worldmap.client.waypoint.WaypointManager.sharesMapIn(mapDimension)) {
             DimensionChunkKey key = new DimensionChunkKey(mapDimension, chunkKey(chunkX, chunkZ));
             int[] previousReport = lastReportedColors.put(key, colors.clone());
             // Re-extraction happens whenever a neighbour arrives. Only send the chunk again
@@ -356,9 +357,22 @@ public class ClientMapManager {
         if (missing != null && !missing.isEmpty()) requestRegionsFromServer(dimension, missing);
     }
 
+    /** Resets per-session request bookkeeping after the server sends a new policy. */
+    public static void onServerPolicyChanged() {
+        serverRequestedRegions.clear();
+        regionsDirty = true;
+    }
+
     /** Sends one throttled region request so panning the map fills in from the server. */
     private static void requestRegionsFromServer(String dimension,
             List<com.runterya.worldmap.network.RegionRequestPayload.Region> regions) {
+        // The server shares no map data for this dimension, so asking would only be dropped. The
+        // regions stay unmarked so a later /wmap reload can still fill them in.
+        if (!com.runterya.worldmap.client.waypoint.WaypointManager.sharesMapIn(dimension)) {
+            regions.forEach(region -> serverRequestedRegions.remove(
+                new DimensionRegionKey(dimension, regionKey(region.regionX(), region.regionZ()))));
+            return;
+        }
         long now = System.currentTimeMillis();
         if (now - lastServerRegionRequestMillis < SERVER_REGION_REQUEST_INTERVAL_MILLIS) {
             // Dropped: the regions stay unmarked so the next frame asks again.

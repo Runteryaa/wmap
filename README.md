@@ -87,11 +87,19 @@ Map data sent over the network is run length encoded, and live chunk updates are
 only broadcast to players within 2048 blocks; everything else is loaded from the
 server's saved map data when a player joins.
 
+Servers read their own settings from the same `config/worldmap.json` as the
+client: whether map data and waypoints are shared, who may edit shared
+waypoints, and how much is sent on join. Any of those can be overridden per
+dimension, modded dimensions included. `/wmap status`, `/wmap stats` and
+`/wmap reload` are available to operators.
+See [docs/server-configuration.md](docs/server-configuration.md).
+
 ## Documentation
 
 - [docs/README.md](docs/README.md) — documentation index
 - [docs/hotwire-compatibility.md](docs/hotwire-compatibility.md) — live reload support
 - [docs/layered-dimension-compatibility.md](docs/layered-dimension-compatibility.md) — adding a modded layered dimension
+- [docs/server-configuration.md](docs/server-configuration.md) — server settings, per-dimension overrides and `/wmap` commands
 - [CHANGELOG.md](CHANGELOG.md) — release history
 
 ## Contributing

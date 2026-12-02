@@ -19,6 +19,7 @@ public class WorldMapMod implements ModInitializer {
         registerPayloads();
 
         com.runterya.worldmap.backend.WorldMapServer.init();
+        com.runterya.worldmap.backend.WorldMapCommands.init();
         LOGGER.info("World Map loaded!");
     }
 
@@ -57,6 +58,10 @@ public class WorldMapMod implements ModInitializer {
             PayloadTypeRegistry.serverboundPlay().register(
                 com.runterya.worldmap.network.RegionRequestPayload.ID,
                 com.runterya.worldmap.network.RegionRequestPayload.CODEC));
+        register("clientbound", com.runterya.worldmap.network.ServerPolicyPayload.ID, () ->
+            PayloadTypeRegistry.clientboundPlay().register(
+                com.runterya.worldmap.network.ServerPolicyPayload.ID,
+                com.runterya.worldmap.network.ServerPolicyPayload.CODEC));
     }
 
     private static void register(String direction,

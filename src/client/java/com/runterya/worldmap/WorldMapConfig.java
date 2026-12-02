@@ -257,7 +257,19 @@ public final class WorldMapConfig {
     private static void save() {
         try {
             Files.createDirectories(CONFIG_FILE.getParent());
+            // The same worldmap.json also holds server settings written by the dedicated
+            // server, so keep every key this class does not own. Otherwise a client toggling
+            // one option would silently reset the server policy.
             JsonObject config = new JsonObject();
+            if (Files.exists(CONFIG_FILE)) {
+                try (Reader reader = Files.newBufferedReader(CONFIG_FILE)) {
+                    com.google.gson.JsonElement existing = JsonParser.parseReader(reader);
+                    if (existing.isJsonObject()) config = existing.getAsJsonObject();
+                } catch (Exception exception) {
+                    WorldMapMod.LOGGER.warn("Could not merge the existing worldmap.json; rewriting it", exception);
+                    config = new JsonObject();
+                }
+            }
             config.addProperty("language", languagePreference.name());
             config.addProperty("openWaypointActionsOnLook", openWaypointActionsOnLook);
             config.addProperty("mapLayer", mapLayer.name());
