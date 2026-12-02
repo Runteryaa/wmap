@@ -58,4 +58,4 @@ jobs:
           version-type: alpha
           loaders: fabric
           game-versions: ${{ matrix.minecraft_version }}
-          changelog: "Check the changelog on github: https://github.com/Runteryaa/wmap/blob/main/CHANGELOG.md"
+          changelog: "Check the changelog for ${{ steps.release.outputs.version }} on github: [CHANGELOG.md](https://github.com/Runteryaa/wmap/blob/main/CHANGELOG.md)"
