@@ -12,6 +12,7 @@ on:
       version:
         description: GitHub release version without the leading v (for example 1.4.17-beta)
         required: true
+        type: string
 
 jobs:
   publish:
@@ -29,6 +30,7 @@ jobs:
       - name: Resolve release version
         id: release
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           TAG_NAME: ${{ github.event.release.tag_name }}
           RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
@@ -36,27 +38,28 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "release" ]; then
             VERSION="${TAG_NAME#v}"
+            IS_PRERELEASE="$RELEASE_PRERELEASE"
           else
-            VERSION="$INPUT_VERSION"
-          fi
-          if [ -z "$VERSION" ]; then
-            echo "::error::No version supplied"
-            exit 1
-          fi
-          # A hyphen marks the beta series; the release workflow uses the same rule.
-          if [ "$EVENT_NAME" = "release" ]; then
-            if [ "$RELEASE_PRERELEASE" = "true" ]; then
-              VERSION_TYPE=beta
-            else
-              VERSION_TYPE=release
+            # Strip whitespace and any accidental leading 'v'
+            CLEAN_INPUT="$(echo "$INPUT_VERSION" | xargs)"
+            VERSION="${CLEAN_INPUT#v}"
+            if [ -z "$VERSION" ]; then
+              echo "::error::No version supplied"
+              exit 1
             fi
-          elif [[ "$VERSION" == *-* ]]; then
+            # Fetch actual prerelease flag from the existing GitHub release
+            IS_PRERELEASE="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q '.isPrerelease')"
+          fi
+
+          if [ "$IS_PRERELEASE" = "true" ]; then
             VERSION_TYPE=beta
           else
             VERSION_TYPE=release
           fi
+
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_type=$VERSION_TYPE" >> "$GITHUB_OUTPUT"
+
       - name: Download matching GitHub release jar
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,7 +71,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --pattern "*-mc${MINECRAFT_VERSION}.jar" \
             --dir build/release
-          test -n "$(find build/release -maxdepth 1 -type f -name '*.jar' -print -quit)"
+
       - name: Publish to Modrinth
         uses: Kir-Antipov/mc-publish@v3.3.1
         with:
@@ -80,4 +83,4 @@ jobs:
           version-type: ${{ steps.release.outputs.version_type }}
           loaders: fabric
           game-versions: ${{ matrix.minecraft_version }}
-          changelog: WorldMap ${{ steps.release.outputs.version }} for Minecraft ${{ matrix.minecraft_version }}.
+          changelog: "Check the changelog on github: https://github.com/Runteryaa/wmap/blob/main/CHANGELOG.md"
