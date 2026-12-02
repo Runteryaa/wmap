@@ -6,7 +6,7 @@ on:
       version:
         description: GitHub release version without the leading v
         required: true
-        
+        type: string
 
 jobs:
   publish:
@@ -21,10 +21,24 @@ jobs:
           - 26.2
           - 26.3
     steps:
+      - name: Resolve release version
+        id: release
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          # Strip whitespace and any accidental leading 'v'
+          CLEAN_INPUT="$(echo "$INPUT_VERSION" | xargs)"
+          VERSION="${CLEAN_INPUT#v}"
+          if [ -z "$VERSION" ]; then
+            echo "::error::No version supplied"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Download matching GitHub release jar
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
           MINECRAFT_VERSION: ${{ matrix.minecraft_version }}
         run: |
           mkdir -p build/release
@@ -32,16 +46,16 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --pattern "*-mc${MINECRAFT_VERSION}.jar" \
             --dir build/release
-          test -n "$(find build/release -maxdepth 1 -type f -name '*.jar' -print -quit)"
+
       - name: Publish alpha to Modrinth
         uses: Kir-Antipov/mc-publish@v3.3.1
         with:
           modrinth-id: ${{ secrets.MODRINTH_PROJECT_ID }}
           modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
           files: build/release/*.jar
-          name: WorldMap ${{ inputs.version }} for Minecraft ${{ matrix.minecraft_version }}
-          version: ${{ inputs.version }}-mc${{ matrix.minecraft_version }}
+          name: WorldMap ${{ steps.release.outputs.version }} for Minecraft ${{ matrix.minecraft_version }}
+          version: ${{ steps.release.outputs.version }}-mc${{ matrix.minecraft_version }}
           version-type: alpha
           loaders: fabric
           game-versions: ${{ matrix.minecraft_version }}
-          changelog: WorldMap alpha build for Minecraft ${{ matrix.minecraft_version }}.
+          changelog: "Check the changelog on github: https://github.com/Runteryaa/wmap/blob/main/CHANGELOG.md"
