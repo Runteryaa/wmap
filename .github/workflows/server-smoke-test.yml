@@ -35,25 +35,41 @@ jobs:
           printf 'online-mode=false\nlevel-type=minecraft\\:flat\nmax-tick-time=-1\n' > run/server.properties
 
           # Start the server in the background. `timeout` is a safety net so a hung
-          # server can never keep the job alive.
-          timeout --signal=INT 360 ./gradlew runServer --console=plain > server.log 2>&1 &
-          GRADLE_PID=$!
-
+          # server can never keep the job alive. Maven Central answers 429 (Too Many
+          # Requests) while other workflows resolve the same buildscript dependencies,
+          # so a failed attempt is retried instead of failing the whole check.
           STARTED=0
-          for attempt in $(seq 1 60); do
-            if grep -q 'Done (' server.log; then
-              STARTED=1
+          for attempt in 1 2 3; do
+            echo "::group::Server start attempt $attempt"
+            timeout --signal=INT 360 ./gradlew runServer --console=plain > server.log 2>&1 &
+            GRADLE_PID=$!
+
+            for second in $(seq 1 60); do
+              if grep -q 'Done (' server.log; then
+                STARTED=1
+                break
+              fi
+              if ! kill -0 "$GRADLE_PID" 2>/dev/null; then
+                break
+              fi
+              sleep 5
+            done
+
+            if [ "$STARTED" -eq 1 ]; then
+              echo "::endgroup::"
               break
             fi
-            if ! kill -0 "$GRADLE_PID" 2>/dev/null; then
-              break
-            fi
-            sleep 5
+
+            tail -n 200 server.log || true
+            kill -9 "$GRADLE_PID" 2>/dev/null || true
+            pkill -INT -f devlaunchinjector || true
+            echo "::warning::Server start attempt $attempt failed; retrying in 30 seconds"
+            echo "::endgroup::"
+            sleep 30
           done
 
           if [ "$STARTED" -ne 1 ]; then
             echo "::error::Dedicated server did not finish starting"
-            tail -n 200 server.log || true
             exit 1
           fi
 

@@ -4,6 +4,14 @@ All notable changes to WorldMap. Versions follow `mod_version` in
 `gradle.properties`; each release is published as one jar per supported
 Minecraft version.
 
+## 1.4.19-beta
+
+### CI
+- The dedicated server smoke test retries a server start that fails while Maven
+  Central answers 429 for the buildscript dependencies, which made the check
+  fail even though the mod itself was fine. The check still fails if three
+  attempts cannot start the server or the mod does not load.
+
 ## 1.4.18-beta
 
 ### Performance
