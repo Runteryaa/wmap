@@ -4,6 +4,18 @@ All notable changes to WorldMap. Versions follow `mod_version` in
 `gradle.properties`; each release is published as one jar per supported
 Minecraft version.
 
+## 1.4.20-beta
+
+### CI
+- Releases now also publish to Modrinth automatically. The release job creates
+  the GitHub release with `GITHUB_TOKEN`, and events caused by that token do not
+  start other workflows, so `release: published` never fired the Modrinth job.
+  The release job now dispatches `modrinth-publish.yml` explicitly with the
+  version from `gradle.properties` (a workflow dispatch is one of the event
+  types that still creates a run).
+- The manual dispatch path remains available for re-publishing an existing
+  release.
+
 ## 1.4.19-beta
 
 ### CI

@@ -91,6 +91,10 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # `gh workflow run` dispatches the Modrinth job below. Events triggered by
+      # GITHUB_TOKEN (including release: published) do not start workflows, so
+      # the release would otherwise never reach Modrinth without a manual run.
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -107,6 +111,7 @@ jobs:
         run: |
           VERSION=$(grep '^mod_version=' gradle.properties | cut -d'=' -f2 | tr -d '\r')
           echo "version=v$VERSION" >> $GITHUB_OUTPUT
+          echo "plain=$VERSION" >> $GITHUB_OUTPUT
       - name: Generate Changelog
         run: |
           LAST_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
@@ -124,3 +129,12 @@ jobs:
           files: build/release/*.jar
           generate_release_notes: false
           prerelease: ${{ contains(steps.get_version.outputs.version, '-') }}
+      - name: Start Modrinth publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # A workflow dispatch started with GITHUB_TOKEN is one of the few events
+          # that still creates a run, unlike release: published.
+          gh workflow run modrinth-publish.yml \
+            --ref main \
+            -f version="${{ steps.get_version.outputs.plain }}"
